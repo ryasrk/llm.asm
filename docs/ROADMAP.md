@@ -54,6 +54,7 @@ Optional cleanup: drop the test-only `attn_prefill_tc` / `attn_prefill_tc8` from
 
 Newest first. One line per meaningful step: date, ID, what changed, commit.
 
+- 2026-11-29 — R10: Temper run 6 kept its first real change: mma3 vectorized scale loads, bit-exact, x1.023 replicated (`72815af` on `temper/20261129-215337-matmul_t2q_mma3`, not promoted); near-miss x1.016 queued for composition.
 - 2026-11-29 — R10: runs 4 (matvec, k=3 parallel, 12 ideas) and 5 (mma3, k=2) kept nothing; decode matvecs are near what their size allows (levers left: host-level fusion / per-shape geometry); mma3 is at 29% of int8 peak with repeatable +1-2% ideas below the margin. Harness: proposer API errors are non-attempts and halt the run.
 - 2026-11-29 — R10: Temper parallel search merged (parallel agent): `--k/--mode parallel`, diverse technique angles steered by the lesson library, search frontier with near-miss expansion (`tree.json`), run budget `--max-cost`; selftest incl. parallel + frontier cases; readers-writer GPU lock, paired KL gate with SE allowance, transient CUDA retries, `temper clean` for finished runs only (`242a0c0`..`1bce0c2`).
 - 2026-11-29 — R1 part 1 done (parallel agent): `SAVE`/`LOAD` KV snapshots in `--serve` for CPU and all GPU KV formats (validated header, model hash, checksum); bit-identical tokens and logits after restart; 147/147 snapshot checks, regress 19/19. 2000-token prefix: LOAD 73 ms vs prefill 218 ms (f32), 22 vs 207 ms (kv8), 41 vs 805 ms (kv16) (`7bfca7b`).

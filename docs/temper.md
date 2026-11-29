@@ -149,6 +149,13 @@ time, so the two are pipelined.
   repeatable), a hoisted epilogue (+1.6-1.8%, repeatable), 2 blocks/SM (spills, x0.85) and L2 hints did
   not clear the margin. Step 1 was cut short by the account usage limit: the harness now treats proposer
   API errors as non-attempts (not judged, no lesson) and halts the run instead of launching more.
+- **Run 6** (`matmul_t2q_mma3`, parallel k=2 x 3 steps, $7.52): **first kept win.** Permuting the
+  shared-memory layout of the activation scales lets each lane read its 8 scales with 2 `ld.shared.v4`
+  instead of 4 `v2` loads in the fac epilogue: bit-exact (identical logits on 120 prompts), mma3 x1.023,
+  replicated x1.024, glu x0.988 (within noise), end-to-end prefill within noise (~1% expected). Commit
+  `72815af` on branch `temper/20261129-215337-matmul_t2q_mma3`. A hoisted store epilogue was submitted as
+  a near-miss (bit-exact, x1.016 repeatable) for later composition. Still ruled out: 2 blocks/SM via a
+  128-register diet (spills).
 
 ## Goal
 
