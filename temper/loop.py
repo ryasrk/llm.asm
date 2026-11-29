@@ -165,6 +165,8 @@ class Run:
             tag = lessons.slug(" ".join(n["hypothesis"].split()[:5]))  # older notes: derive a name
         if tag in ("none", "untagged") and not n:
             return
+        if str(v.get("decision", "")).startswith("infrastructure error"):
+            return  # the shared GPU failed, not the idea: no lesson
         target = v.get("task", {}).get("target", ",".join(v.get("changed", [])) or "?")
         explored = v.get("failed") == "scope" and "no change" in str(v["gates"][0].get("detail", ""))
         if v.get("kept"):
