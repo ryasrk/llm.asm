@@ -97,7 +97,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("selftest")
     p.add_argument("--only")
-    p.add_argument("--kl", type=int, default=12)
+    p.add_argument("--kl", type=int, default=24)
     p = sub.add_parser("gate")
     p.add_argument("--gen", help="generator file to judge (default: the working copy)")
     p.add_argument("--patch", help="candidate patch to apply onto --base-rev and judge")

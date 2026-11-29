@@ -1,8 +1,6 @@
-diff --git a/scripts/gen_t2_ptx.py b/scripts/gen_t2_ptx.py
-index fab9c1a..3503b30 100644
---- a/scripts/gen_t2_ptx.py
-+++ b/scripts/gen_t2_ptx.py
-@@ -943,6 +943,49 @@ def matvec_t2q(name, R, noalloc=False):
+--- a/scripts/gen_t2_ptx.py	2026-11-29 13:20:30.502461634 +0700
++++ b/scripts/gen_t2_ptx.py	2026-11-29 13:20:30.510415846 +0700
+@@ -943,6 +943,49 @@
      a(f"""    add.u32         %r10, %r10, 512;
      bra             {name}_LOOP;
  {name}_DONE:""")

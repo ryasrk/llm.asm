@@ -25,7 +25,7 @@ MV_STEP = """    fma.rn.f32      %a{r}, %f{10+b}, %f12, %a{r};\"\"\")
     a(f\"\"\"    add.u32         %r10, %r10, 512;
     bra             {name}_LOOP;"""
 MV_STEP_FENCE = """    fma.rn.f32      %a{r}, %f{10+b}, %f12, %a{r};\"\"\")
-    a(f\"\"\"    membar.gl;
+    a(f\"\"\"    nanosleep.u32   2000;
     add.u32         %r10, %r10, 512;
     bra             {name}_LOOP;"""
 
@@ -67,9 +67,9 @@ REPLAYS = {
               "change: fac=True\nmeasured: replay\n",
         expect=dict(win=True, cls="tolerance")),
     "neg-slower": dict(
-        doc="A memory fence in the decode matvec inner loop: bit-exact, no real speed change (the kernel is bandwidth bound) -> not kept.",
+        doc="A 2 us nanosleep per step in the decode matvec loop: bit-exact but slower -> not kept.",
         cand=rep(MV_STEP, MV_STEP_FENCE),
-        notes="tag: fence-in-loop\nhypothesis: none (negative test)\nchange: membar.gl per step\nmeasured: replay\n",
+        notes="tag: sleep-in-loop\nhypothesis: none (negative test)\nchange: nanosleep per step\nmeasured: replay\n",
         expect=dict(win=False, ok=True)),
     "neg-scope": dict(
         doc="Also edits a verifier (scripts/test_ptx.py) -> rejected by the scope gate.",

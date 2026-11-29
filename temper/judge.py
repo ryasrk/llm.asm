@@ -278,10 +278,17 @@ class Judge:
         cand = self.kl.eval(cbin, prompts, f"{tag}-{n}")
         identical = base["hash"] == cand["hash"]
         new_flips = [i for i in range(n) if base["top1"][i] and not cand["top1"][i] and cand["gap"][i] >= s.tie_gap]
-        limit = base["mean"] * (1 + s.kl_rel) + s.kl_abs
+        # Paired test on per-prompt KL differences. Per-prompt KL is heavy-tailed and two builds that
+        # differ only in rounding already differ by ~4e-4 per prompt, so the allowed increase
+        # (kl_rel of the base mean + kl_abs) is widened by 2 standard errors of the mean difference:
+        # few prompts -> wide, 120 prompts -> tight. A real regression (per-128 scales: x2.4) stays out.
+        d = np.array(cand["kl"]) - np.array(base["kl"])
+        se = float(d.std(ddof=1) / np.sqrt(len(d))) if len(d) > 1 else 0.0
+        limit = base["mean"] * (1 + s.kl_rel) + s.kl_abs + 2 * se
         ok = identical or (cand["mean"] <= limit and not new_flips)
-        return v.gate(f"kl{n}", ok, base_mean=base["mean"], cand_mean=cand["mean"], limit=limit, identical=identical,
-                      new_top1_flips=new_flips, top1=[float(np.mean(base["top1"])), float(np.mean(cand["top1"]))])
+        return v.gate(f"kl{n}", ok, base_mean=base["mean"], cand_mean=cand["mean"], limit=limit, se_diff=se,
+                      identical=identical, new_top1_flips=new_flips,
+                      top1=[float(np.mean(base["top1"])), float(np.mean(cand["top1"]))])
 
     def confirm(self, v):
         """Full KL gate before a change is kept."""
