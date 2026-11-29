@@ -132,6 +132,13 @@ time, so the two are pipelined.
   48-register budget x0.997. Proposer conclusion: occupancy and register budget do not limit the
   kernel from DRAM. Exposed two judge weaknesses, both fixed: e2e decode noise (bimodal clocks) and
   single-measurement wins at the margin.
+- **Run 3** (`matvec_t2q`, first parallel run: `--k 2 --mode parallel --steps 1 --budget 2
+  --max-cost 6`, $1.98, 5.3 min wall for 4 proposers): angles work-split, vectorized-access,
+  async-copy, dram-locality (memory-level parallelism, latency hiding, cache operators and occupancy
+  were skipped as already tried without gain). Peak 3 proposers at once, the 4th started when the
+  budget reservation allowed. Nothing kept: one row per warp x0.971, cp.async weight staging x0.956
+  (both correct), 128-bit scale loads and warp-interleaved row mapping measured ~x1.00 by their
+  proposers and not submitted. All four recorded as lessons.
 
 ## Goal
 
