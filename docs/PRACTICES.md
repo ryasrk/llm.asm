@@ -74,6 +74,11 @@ reason goes in the commit message.
 - `/tmp` is a 3.9 GB RAM tmpfs: big logits dumps go to `~/LLM/eval/tmp`.
 - Never `pkill -f` a pattern that also appears in the same shell command (kills the shell).
 - Temporary builds (`build/kl-*`, `build/prof-*`) are deleted when the experiment ends.
+- Shared directories (`~/LLM/temper-runs`, worktrees) may belong to another live process or agent:
+  clean up only what you own (`python -m temper clean` skips live runs). A blanket cleanup loop
+  once deleted a parallel agent's running self-test.
+- GPU: correctness work takes the lock shared (`flock -s ~/LLM/.gpu.lock cmd`), timing takes it
+  exclusive (`flock ~/LLM/.gpu.lock cmd`), or the measurements are wrong.
 
 ## 6. Git and docs
 

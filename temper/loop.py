@@ -23,6 +23,7 @@ class Run:
         self.dir = config.RUNS / self.id
         self.dir.mkdir(parents=True, exist_ok=True)
         self.log = Log(self.dir / "run.log")
+        (self.dir / "active.pid").write_text(str(os.getpid()))  # `temper clean` skips live runs
         self.s = settings
         self.record_lessons = record_lessons
         self.judge_rev = tree.rev(base_rev)
@@ -311,6 +312,7 @@ class Run:
         return md
 
     def close(self, delete_branch=False):
+        (self.dir / "active.pid").unlink(missing_ok=True)
         self.head_rev_at_close = self.head()
         self.judge.close()
         tree.remove(self.main)  # the branch keeps the kept commits

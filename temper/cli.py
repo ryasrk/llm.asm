@@ -127,6 +127,37 @@ def run_cmd(a):
     return 0
 
 
+def clean(a):
+    """Remove worktrees (and empty selftest branches) of runs whose process is gone. A run that is
+    still alive (its active.pid process exists) is never touched: several Temper processes and
+    agents share ~/LLM/temper-runs."""
+    import os
+    from .util import sh
+    removed = 0
+    for w in sh(["git", "worktree", "list", "--porcelain"], cwd=config.ROOT).stdout.split("\n\n"):
+        path = next((ln[9:] for ln in w.splitlines() if ln.startswith("worktree ")), "")
+        if not path.startswith(str(config.RUNS)):
+            continue
+        run_dir = Path(path)
+        while run_dir.parent != config.RUNS and run_dir != run_dir.parent:
+            run_dir = run_dir.parent
+        pidf = run_dir / "active.pid"
+        if pidf.exists():
+            try:
+                os.kill(int(pidf.read_text()), 0)
+                continue  # live run
+            except (OSError, ValueError):
+                pass
+        tree.remove(Path(path))
+        removed += 1
+    for b in sh(["git", "branch", "--list", "temper/*selftest*"], cwd=config.ROOT).stdout.split():
+        run_dir = config.RUNS / b.split("/", 1)[1]
+        if not (run_dir / "active.pid").exists():
+            sh(["git", "branch", "-D", b], cwd=config.ROOT, check=False)
+    print(f"removed {removed} stale worktrees")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="temper", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -150,6 +181,7 @@ def main(argv=None):
     p.add_argument("--model", default="opus")
     p.add_argument("--budget", type=float, default=5.0, help="USD limit per proposer call")
     p.add_argument("--base-rev", default="HEAD", help="start from this commit / branch (e.g. a previous run)")
+    sub.add_parser("clean", help="remove worktrees of finished runs (never live ones)")
     p = sub.add_parser("lessons")
     p.add_argument("--prune", action="store_true")
     a = ap.parse_args(argv)
@@ -159,6 +191,8 @@ def main(argv=None):
         return gate(a)
     if a.cmd == "run":
         return run_cmd(a)
+    if a.cmd == "clean":
+        return clean(a)
     if a.prune:
         for f in lessons.prune():
             print("removed", f)
