@@ -39,6 +39,12 @@ class Settings:
     kl_abs: float = 2e-5          # ... plus this (the per-build noise floor)
     tie_gap: float = 0.1          # a new top-1 flip is tolerated only if the ref's top-2 gap is below this
     golden_n: int = 32            # greedy tokens compared for bit-exact candidates
+    # parallel proposers and search (search.py)
+    max_parallel: int = 3         # proposers running at the same time
+    min_reserve_usd: float = 0.25  # with --max-cost: do not start a proposer with less budget than this
+    frontier_size: int = 4        # live near-misses kept on the frontier (best scores)
+    expand_penalty: float = 0.01  # frontier priority = kernel ratio vs best - penalty * expansions
+    near_max_expand: int = 2      # a near-miss leaves the frontier after this many expansions
 
     def dict(self):
         return asdict(self)

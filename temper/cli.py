@@ -2,8 +2,19 @@
 
   python -m temper selftest [--only NAME]          verify the harness with replays (no LLM)
   python -m temper gate [--gen FILE | --patch P] [--base-rev R]   judge a generator / a patch vs a base
-  python -m temper run --target K [--steps N] [--flavors invariant,architecture] [--model opus] [--budget 5]
+  python -m temper run --target K [--steps N] [--k K] [--mode parallel|sequential] [--max-parallel 3]
+                       [--max-cost USD] [--flavors invariant,architecture] [--model opus] [--budget 5]
   python -m temper lessons [--prune]
+
+run: each step asks K proposers per flavor (Harness2: K invariant + K architecture candidates).
+  --mode parallel     the K x flavors proposers of a step run concurrently (at most --max-parallel at
+                      once); the judge evaluates finished proposals one at a time as they arrive
+  --mode sequential   K successive steps of one proposer per flavor, each building on the last kept
+                      change (with --k 1 this is the old --steps behaviour; total steps = steps x K)
+  Each step expands the most promising node of the search frontier: the run's best or a near-miss
+  (correct, kernel ratio above 1 but below the win margin). Nothing is kept unless the judge declares
+  a win against the run's best. --max-cost caps the summed proposer cost of the whole run; --budget
+  is the per-proposer limit. Tree: <run>/tree.json and report.md.
 """
 import argparse
 import sys
@@ -15,15 +26,28 @@ from .config import Settings
 from .loop import Run
 from .proposer import ClaudeProposer, ReplayProposer
 from .replays import REPLAYS
+from . import searchtest
 
 
 def selftest(a):
     s = Settings(kl_quick=a.kl, kl_full=a.kl, bench_rounds=8, e2e_rounds=2)
-    names = [a.only] if a.only else list(REPLAYS)
+    extra = ["search-logic", "parallel-frontier"]
+    names = [a.only] if a.only else list(REPLAYS) + extra
+    failures = []
+    if "search-logic" in names:
+        bad = searchtest.logic(s)
+        print(f"SELFTEST search-logic: {'OK' if not bad else 'MISMATCH ' + str(bad)}  (angles, budget, scheduler, frontier)")
+        failures += [("search-logic", b) for b in bad]
+    if "parallel-frontier" in names:
+        bad = searchtest.parallel_frontier(
+            lambda name, base: Run(name, s, base_transform=base, record_lessons=False))
+        print(f"SELFTEST parallel-frontier: {'OK' if not bad else 'MISMATCH ' + str(bad)}  "
+              "(concurrent replay proposers, pipelined judging, keep, near-miss expansion)")
+        failures += [("parallel-frontier", b) for b in bad]
+    names = [n for n in names if n in REPLAYS]
     groups = {}
     for n in names:
         groups.setdefault(n if REPLAYS[n].get("base") else "_prod", []).append(n)
-    failures = []
     for key, ns in groups.items():
         base = REPLAYS[ns[0]].get("base") if key != "_prod" else None
         run = Run(f"selftest-{key.strip('_')}", s, base_transform=base, record_lessons=False)
@@ -77,13 +101,24 @@ def gate(a):
 
 
 def run_cmd(a):
-    s = Settings()
-    run = Run(f"{a.target}", s, base_rev=a.base_rev)
+    s = Settings(max_parallel=a.max_parallel)
+    run = Run(f"{a.target}", s, base_rev=a.base_rev, max_cost=a.max_cost)
     try:
-        def make(flavor):
+        def make(flavor, j=0):
             return ClaudeProposer(model=a.model, budget_usd=a.budget, secret_dirs=[run.dir / "secret"])
-        for i in range(a.steps):
-            kept = run.step(i, make, a.target, a.flavors.split(","))
+        flavors = a.flavors.split(",")
+        if a.mode == "parallel":
+            plan = [(a.k, a.max_parallel)] * a.steps
+        else:  # Harness2 sequential: K successive steps of one proposer per flavor
+            plan = [(1, 1)] * (a.steps * a.k)
+        run.log(f"mode {a.mode}: {len(plan)} step(s) x {plan[0][0] if plan else 0} per flavor x {len(flavors)} "
+                f"flavor(s), max {a.max_parallel} in parallel, per-proposer budget ${a.budget:.2f}"
+                + (f", run max ${a.max_cost:.2f}" if a.max_cost is not None else ""))
+        for i, (k, par) in enumerate(plan):
+            if run.budget.exhausted():
+                run.log(f"max-cost reached (${run.budget.spent:.2f}); stopping before step {i}")
+                break
+            kept = run.step(i, make, a.target, flavors, k=k, max_parallel=par)
             run.log(f"step {i}: {'kept ' + kept['id'] if kept else 'nothing kept'}")
         print(run.report())
         print(f"kept changes are on branch {run.branch} (not merged; review before promoting)")
@@ -103,12 +138,17 @@ def main(argv=None):
     p.add_argument("--patch", help="candidate patch to apply onto --base-rev and judge")
     p.add_argument("--base-rev", default="HEAD")
     p.add_argument("--quick", action="store_true")
-    p = sub.add_parser("run")
+    p = sub.add_parser("run", description=__doc__.split("\n\n", 1)[1], formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--target", required=True)
-    p.add_argument("--steps", type=int, default=1)
+    p.add_argument("--steps", type=int, default=1, help="search steps (sequential mode: steps x K)")
+    p.add_argument("--k", type=int, default=1, help="proposers per flavor per step (Harness2 K)")
+    p.add_argument("--mode", choices=("parallel", "sequential"), default="sequential",
+                   help="parallel: a step's proposers run concurrently; sequential: K successive steps")
+    p.add_argument("--max-parallel", type=int, default=Settings.max_parallel, help="concurrent proposers")
+    p.add_argument("--max-cost", type=float, default=None, help="USD cap on the summed proposer cost of the run")
     p.add_argument("--flavors", default="invariant,architecture")
     p.add_argument("--model", default="opus")
-    p.add_argument("--budget", type=float, default=5.0)
+    p.add_argument("--budget", type=float, default=5.0, help="USD limit per proposer call")
     p.add_argument("--base-rev", default="HEAD", help="start from this commit / branch (e.g. a previous run)")
     p = sub.add_parser("lessons")
     p.add_argument("--prune", action="store_true")

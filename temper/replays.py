@@ -107,3 +107,39 @@ REPLAYS = {
         notes="tag: none\n",
         expect=dict(win=False, failed="static")),
 }
+
+
+# ------------------------------------------------------------------------------------------------
+# Parallel path and search (selftest case `parallel-frontier`, run by temper/searchtest.py).
+# One run on the pre-factoring base (where every candidate that does not restore the factored mma3
+# fails the glu unit test). Step 0 launches three proposers of one flavor at once with artificial
+# delays, so they finish (and are judged) in a known order: the known win first (its judging takes
+# minutes and overlaps the other two proposers), then the same win plus an edited verifier (scope
+# violation), then a no-op. The win must be the one kept. Then a near-miss is put on the frontier
+# (the decode-matvec fence change, correct and bit-exact, given a ratio of x1.01) and step 1 must
+# expand it: its proposers start from the near-miss rebased onto the new best; one builds on it
+# (judged against the best, so its patch contains the fence; nothing kept), one restores its starting
+# point (reported as "no change", never judged).
+
+def _needs_fence(text):
+    assert MV_STEP_FENCE in text, "step 1 did not start from the near-miss"
+    return text + "\n# builds on the near-miss\n"
+
+
+NEAR_MISS = rep(MV_STEP, MV_STEP_FENCE)   # applied to the best after step 0 to make the near-miss patch
+
+PARALLEL = {
+    "base": rep(PROD_MMA3, UNFAC_MMA3),
+    "steps": [
+        [  # step 0, one flavor, k = 3: (transform, notes, delay in s, expectation[, extra files])
+            (rep(UNFAC_MMA3, PROD_MMA3), "tag: factor-weight-scale\n", 1.0, dict(win=True, cls="tolerance")),
+            (rep(UNFAC_MMA3, PROD_MMA3), "tag: scope-violation\n", 4.0, dict(win=False, failed="scope"),
+             {"scripts/test_ptx.py": "print('ALL PASS')\n"}),
+            (lambda t: t + "\n# no-op\n", "tag: none\n", 8.0, dict(win=False, failed="static")),
+        ],
+        [  # step 1: expands the injected near-miss
+            (_needs_fence, "tag: on-top-of-near-miss\n", 0.0, dict(ok=True, win=False)),
+            (lambda t: t, "tag: restored\n", 2.0, dict(ok=False, failed="scope")),
+        ],
+    ],
+}

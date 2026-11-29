@@ -12,12 +12,25 @@ PY=~/LLM/.venv/bin/python
 $PY -m temper selftest                      # verify the harness itself with replays (no LLM, ~10 min)
 $PY -m temper gate                          # judge your working-copy scripts/gen_t2_ptx.py vs HEAD
 $PY -m temper run --target matvec_t2q --steps 2 --model opus --budget 5
+$PY -m temper run --target matvec_t2q --k 2 --mode parallel --steps 2 --budget 3 --max-cost 20
 $PY -m temper lessons [--prune]
 ```
 
-Runs live in `~/LLM/temper-runs/<run-id>/` (`run.log`, `report.md`, `cand/<id>/verdict.json`,
-`patch.diff`, `prompt.txt`, `proposer.log`). Kept changes are commits on branch `temper/<run-id>`;
-nothing is merged into `main` automatically.
+Runs live in `~/LLM/temper-runs/<run-id>/` (`run.log`, `report.md`, `tree.json`,
+`cand/<id>/verdict.json`, `patch.diff`, `delta.diff`, `prompt.txt`, `proposer.log`). Kept changes are
+commits on branch `temper/<run-id>`; nothing is merged into `main` automatically.
+
+Run options (Harness2 semantics for `--k` / `--mode`):
+
+| option | meaning |
+|---|---|
+| `--k K` | proposers per flavor per step (K invariant + K architecture candidates; default 1) |
+| `--mode parallel` | a step's K x flavors proposers run concurrently; finished proposals are judged one at a time as they arrive |
+| `--mode sequential` | K successive steps of one proposer per flavor, each starting from the last kept change (default; with `--k 1` this is plain `--steps`) |
+| `--steps N` | search steps (sequential mode runs N x K steps) |
+| `--max-parallel P` | at most P proposers at once (default 3) |
+| `--budget USD` | limit per proposer call (`claude --max-budget-usd`) |
+| `--max-cost USD` | cap on the summed proposer cost of the whole run |
 
 ## Implementation (temper/)
 
@@ -30,9 +43,11 @@ nothing is merged into `main` automatically.
 | `build.py` | builds `asm-llm-gpu` variants in the judge tree with a given PTX include |
 | `proposer.py` | `ClaudeProposer` (headless Claude Code in bwrap, writes only its worktree), `ReplayProposer` |
 | `loop.py` | a run: branch, steps of invariant + architecture candidates, compose, confirm, keep, reflect |
+| `search.py` | parallel proposers and search: angles, run budget, scheduler, search tree / frontier |
 | `lessons.py` + `lessons/` | evidence library (seeded from this repo's manual kernel history), pruning |
 | `knowledge/sm120.md` | architecture pack given to every proposer |
-| `replays.py` | self-test: a known win and negative cases the judge must decide correctly |
+| `replays.py` | self-test: a known win and negative cases the judge must decide correctly, plus the parallel scenario |
+| `searchtest.py` | self-test cases `search-logic` (no GPU) and `parallel-frontier` (replay proposers in parallel) |
 
 Gates in order (cheapest first): scope, generate (sandbox), static (same entries and parameter
 lists, at least one kernel changed), resources (no new spills, max threads >= launch block), unit
@@ -53,6 +68,52 @@ real regression moves both. Proposers record measured negative results as lesson
 **Benchmark inputs are DRAM-resident.** The kernel A/B replicates its inputs into enough independent
 sets to exceed 4x the 32 MB L2 and rotates through them, like the engine's 28 layers of distinct
 weights. The first version reused one set (15.7 MB for decode), which fits in L2.
+
+## Parallel proposers and search (search.py)
+
+Following Harness2 (K invariant + K domain candidates per step, probed in parallel, then composed)
+and Kernel Forge / tree-search kernel agents (explore several optimization paths, expand the
+promising ones). Proposer time (an LLM session, 2-7 min) dominates; judging is 2-5 min of mostly GPU
+time, so the two are pipelined.
+
+- **One judge, many proposers.** In parallel mode every proposer of a step gets its own worktree and
+  sandbox and runs in its own thread (at most `--max-parallel`). Finished proposals go into a queue;
+  the main thread, the only one that talks to the (not thread-safe) judge, evaluates them one at a
+  time in completion order while the others are still working. GPU timing stays serialized by the
+  flock on `~/LLM/.gpu.lock`, which both the judge and the proposers' own benchmarks take; unit tests
+  and generation do not take it. Within a step every candidate is judged against the same base; the
+  step then composes the winners (each winner's `delta.diff` relative to the step's starting point,
+  applied together), confirms the best with the full KL / identity gate and keeps it.
+- **Diversity.** With K > 1 each proposer gets an *angle*: a technique family of its flavor
+  (invariant: memory-level parallelism, work split, vectorized access, latency hiding, instruction
+  diet, reduction / epilogue; architecture: cache operators, occupancy / registers, cp.async, instruction
+  choice, DRAM locality, launch overlap). Families not used earlier in the run and not matched by a
+  lesson tag with a no-gain outcome (`neutral`, `loss`, `invalid`) for this target come first; the
+  prompt names the angle and lists the other in-flight proposers' angles ("do not try their ideas").
+- **Search tree.** `tree.json` records every evaluated candidate under the node it was expanded from.
+  The frontier holds the run's current best (the newest kept change, or the root) and up to 4
+  *near-misses*: candidates that passed every correctness gate with a kernel ratio above 1.0 but no
+  win (in practice: below the 2% margin, or not replicated). Each step expands the frontier node with
+  the highest priority = kernel ratio vs the best - 0.01 x expansions (the best counts as 1.0); a
+  near-miss leaves the frontier after 2 expansions. Expanding a near-miss rebases its patch onto the
+  current best as a detached commit; the proposers start there and are told so. The judge still
+  compares their result with the run's best (its patch contains the near-miss too), so nothing is
+  kept unless it is a win against the best. A keep makes older near-misses stale (they were measured
+  against a base that is no longer the best). The motivating case is run 1's transposed warp
+  reduction: correct and ~+2% from DRAM, right at the margin, worth combining with a load-side change
+  rather than forgetting. `report.md` renders the tree.
+- **Budget.** `--max-cost` caps the summed proposer `cost_usd` of the run. A proposer reserves its
+  `--budget` before it starts (capped at what is left, never below $0.25), so concurrent proposers
+  cannot overshoot together; the proposer is started with the granted amount as `--max-budget-usd`.
+  Proposers that cannot fit are skipped (`failed: budget`), later steps are not started.
+- **Self-test.** `search-logic` checks angle choice, budget reservation, the scheduler's completion
+  order and bound, and the frontier rules without the GPU. `parallel-frontier` runs a real run with
+  three replay proposers in one step (a bit-exact no-gain change, a no-op, the known factor-scales
+  win, with delays of 1 / 4 / 8 s): they must run concurrently, be judged in completion order with the
+  first judgement overlapping the still-running proposers, and the win must be kept. Then a near-miss
+  is placed on the frontier and step 1 must expand it: one child builds on it (its judged patch must
+  contain the near-miss, nothing kept), one restores its starting point (reported as no change, not
+  judged).
 
 ## Results log
 
@@ -87,8 +148,8 @@ What the published systems lack and Temper has:
 
 ## Loop
 
-1. **Propose.** The agent edits one kernel generator function. Two candidates per step, as in
-   Harness2:
+1. **Propose.** The agent edits one kernel generator function. 2K candidates per step (K per
+   flavor, `--k`, run in parallel with `--mode parallel`; see above), as in Harness2:
    - *invariant*: a general technique (register prefetch, fusion, vectorized loads, tiling);
    - *architecture*: an sm_120-specific change (`ldmatrix`, mma shapes, smem layout, PDL).
    Each request carries an architecture knowledge pack (PTXBench: without one, models rarely use the
