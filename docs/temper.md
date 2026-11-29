@@ -139,6 +139,16 @@ time, so the two are pipelined.
   budget reservation allowed. Nothing kept: one row per warp x0.971, cp.async weight staging x0.956
   (both correct), 128-bit scale loads and warp-interleaved row mapping measured ~x1.00 by their
   proposers and not submitted. All four recorded as lessons.
+- **Run 4** (`matvec_t2q`, parallel k=3 x 2 flavors x 2 steps, $5.60): nothing kept; 12 ideas
+  (row regrouping R=2/R=8 with matching geometry, coalesced loads, L2 hints, occupancy, cp.async
+  staging, int8 mma for decode, PDL prefetch, instruction diet) all within noise or slower. Per-shape
+  DRAM measurement: small matvecs reach ~100 GB/s, large ~200-270, so the remaining decode levers are
+  kernel fusion (gate+up: ~6 us/layer) and per-shape geometry (~3-4%), both host-level.
+- **Run 5** (`matmul_t2q_mma3`, parallel k=2, $4.09): nothing kept. The kernel runs at ~20 Tmac/s
+  (29% of the 69.5 Tmac/s int8 peak) with 176 registers = 1 block/SM; deeper prefetch (+1%,
+  repeatable), a hoisted epilogue (+1.6-1.8%, repeatable), 2 blocks/SM (spills, x0.85) and L2 hints did
+  not clear the margin. Step 1 was cut short by the account usage limit: the harness now treats proposer
+  API errors as non-attempts (not judged, no lesson) and halts the run instead of launching more.
 
 ## Goal
 

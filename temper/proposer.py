@@ -140,16 +140,28 @@ class ClaudeProposer:
         prompt = render(task)
         (Path(ws).parent / "prompt.txt").write_text(prompt)
         budget = task.get("budget_usd") or self.budget  # the run's --max-cost may grant less
-        r = subprocess.run(self.cmd(ws, prompt, budget), capture_output=True, text=True, timeout=self.timeout)
+        r = subprocess.run(self.cmd(ws, prompt, budget), capture_output=True, text=True, timeout=self.timeout,
+                           stdin=subprocess.DEVNULL)
         (Path(ws).parent / "proposer.log").write_text(r.stdout[-20000:] + "\n--- stderr\n" + r.stderr[-5000:])
-        cost = 0.0
+        cost, err = 0.0, None
         try:
-            cost = float(json.loads(r.stdout).get("total_cost_usd", 0.0))
+            res = json.loads(r.stdout)
+            cost = float(res.get("total_cost_usd", 0.0))
+            if res.get("is_error") or res.get("api_error"):
+                # the session ended on an API error (usage limit, rate limit, overload): its partial
+                # edit is not an attempt and must not be judged or turned into a lesson
+                err = f"API error: {res.get('api_error') or res.get('api_error_type') or 'unknown'}: " \
+                      f"{str(res.get('result', ''))[:160]}"
         except (ValueError, AttributeError):
-            pass
+            if r.returncode != 0:
+                err = f"proposer exited {r.returncode}: {r.stderr[-300:]}"
         notes_f = Path(ws) / config.NOTES
         notes = notes_f.read_text() if notes_f.exists() else ""
-        return {"notes": notes, "cost_usd": cost, "returncode": r.returncode}
+        out = {"notes": notes, "cost_usd": cost, "returncode": r.returncode}
+        if err:
+            out["error"] = err
+            out["fatal"] = "usage_limit" in err or "rate_limit" in err  # stop launching more proposers
+        return out
 
 
 def parse_notes(text):

@@ -117,19 +117,27 @@ class Budget:
         self.max, self.floor = max_cost, floor
         self.spent, self.reserved = 0.0, 0.0
         self.cv = threading.Condition()
+        self.halted = None  # reason, once a proposer hit an account limit: nothing new may start
 
     def left(self):
         return float("inf") if self.max is None else self.max - self.spent - self.reserved
 
+    def halt(self, reason):
+        with self.cv:
+            self.halted = self.halted or reason
+            self.cv.notify_all()
+
     def exhausted(self):
         with self.cv:
-            return self.max is not None and self.max - self.spent < self.floor
+            return bool(self.halted) or (self.max is not None and self.max - self.spent < self.floor)
 
     def reserve(self, want):
         """Blocks until `want` (or at least `floor`) fits; returns the amount granted, or None when it
         never will (nothing is in flight that could free budget)."""
         with self.cv:
             while True:
+                if self.halted:
+                    return None
                 left = self.left()
                 if left >= want or (self.max is not None and left >= self.floor and self.reserved == 0):
                     amt = min(want, left)
@@ -265,7 +273,8 @@ class Scheduler:
         with self.sem:
             amt = self.budget.reserve(job.get("budget", 0.0))
             if amt is None:
-                prop = {"notes": "", "skipped": "max-cost reached", "cost_usd": 0.0}
+                prop = {"notes": "", "cost_usd": 0.0,
+                        "skipped": f"halted: {self.budget.halted}" if self.budget.halted else "max-cost reached"}
             else:
                 with self.lock:
                     self.active += 1
@@ -283,6 +292,8 @@ class Scheduler:
                     prop["seconds"] = round(prop["t_end"] - t0, 1)
                     prop["budget_granted"] = round(amt, 2)
                     self.budget.settle(amt, prop.get("cost_usd", 0.0))
+                if prop.get("fatal"):  # account limit: no new proposer may start
+                    self.budget.halt(prop.get("error", "proposer account limit"))
         self.q.put((job, prop))
 
     def results(self):

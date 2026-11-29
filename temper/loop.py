@@ -73,7 +73,12 @@ class Run:
             self.log(f"{cid}: proposer failed: {prop['error'][:300]}")
         unchanged = start != head and (Path(ws) / config.GEN).read_text() == sh(
             ["git", "show", f"{start}:{config.GEN}"], cwd=ws).stdout
-        if prop.get("skipped"):
+        if prop.get("error"):  # API failure / crash: not an attempt, not judged, no lesson
+            v = {"id": cid, "ok": False, "win": False, "failed": "proposer",
+                 "gates": [{"gate": "proposer", "ok": False, "detail": prop["error"][:300]}]}
+            if prop.get("fatal"):
+                self.budget.halt(prop["error"][:200])
+        elif prop.get("skipped"):
             v = {"id": cid, "ok": False, "win": False, "failed": "budget", "decision": f"skipped: {prop['skipped']}",
                  "gates": [{"gate": "budget", "ok": False, "detail": prop["skipped"]}]}
             self.log(f"{cid}: skipped ({prop['skipped']})")
@@ -159,7 +164,7 @@ class Run:
         self.log(f"kept {v['id']} -> {self.head()[:10]}")
 
     def reflect(self, v):
-        if not self.record_lessons:
+        if not self.record_lessons or v.get("failed") == "proposer":
             return
         n = v.get("notes", {})
         tag = n.get("tag") or "untagged"
@@ -246,7 +251,8 @@ class Run:
         With max_parallel=1 the proposers run one after another (the next one still overlaps the
         judging of the previous one)."""
         if self.budget.exhausted():
-            self.log(f"step {i}: max-cost reached (${self.budget.spent:.2f}); not started")
+            why = f"halted ({self.budget.halted})" if self.budget.halted else f"max-cost reached (${self.budget.spent:.2f})"
+            self.log(f"step {i}: {why}; not started")
             return None
         node, start, parent_desc = self.start_point(i)
         self.search.expanded(node)
