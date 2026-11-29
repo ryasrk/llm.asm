@@ -127,6 +127,7 @@ use `--ctx 8192` or more:
 
 ```toml
 model = "tb17"                      # any name; the server serves its one model
+model_reasoning_effort = "minimal"  # thinking off: small models put tool calls inside <think>
 model_provider = "llmasm"
 
 [model_providers.llmasm]
