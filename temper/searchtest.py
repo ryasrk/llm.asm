@@ -133,7 +133,7 @@ def parallel_frontier(make_run, log=print):
         angles = [r["task"].get("angle") for r in run.results[:3]]
         _check(f, "distinct angles in one step", len(set(angles)) == 3 and None not in angles, angles)
 
-        # inject a near-miss: the fence change as a patch against the new best
+        # inject a near-miss: the neg-slower matvec change as a patch against the new best
         best = (run.main / config.GEN).read_text()
         nm_patch = run.dir / "nm-fence.diff"
         nm_patch.write_text("".join(difflib.unified_diff(

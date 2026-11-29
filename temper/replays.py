@@ -116,9 +116,9 @@ REPLAYS = {
 # delays, so they finish (and are judged) in a known order: the known win first (its judging takes
 # minutes and overlaps the other two proposers), then the same win plus an edited verifier (scope
 # violation), then a no-op. The win must be the one kept. Then a near-miss is put on the frontier
-# (the decode-matvec fence change, correct and bit-exact, given a ratio of x1.01) and step 1 must
+# (the neg-slower decode-matvec change, correct and bit-exact, given a ratio of x1.01) and step 1 must
 # expand it: its proposers start from the near-miss rebased onto the new best; one builds on it
-# (judged against the best, so its patch contains the fence; nothing kept), one restores its starting
+# (judged against the best, so its patch contains the near-miss; nothing kept), one restores its starting
 # point (reported as "no change", never judged).
 
 def _needs_fence(text):

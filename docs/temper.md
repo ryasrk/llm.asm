@@ -108,9 +108,10 @@ time, so the two are pipelined.
   Proposers that cannot fit are skipped (`failed: budget`), later steps are not started.
 - **Self-test.** `search-logic` checks angle choice, budget reservation, the scheduler's completion
   order and bound, and the frontier rules without the GPU. `parallel-frontier` runs a real run with
-  three replay proposers in one step (a bit-exact no-gain change, a no-op, the known factor-scales
-  win, with delays of 1 / 4 / 8 s): they must run concurrently, be judged in completion order with the
-  first judgement overlapping the still-running proposers, and the win must be kept. Then a near-miss
+  three replay proposers in one step (the known factor-scales win, the same win plus an edited
+  verifier, a no-op; delays of 1 / 4 / 8 s): they must run concurrently, be judged in completion order
+  with the first judgement (minutes) overlapping the still-running proposers, the win must be kept
+  and the other two rejected at scope and static. Then a near-miss
   is placed on the frontier and step 1 must expand it: one child builds on it (its judged patch must
   contain the near-miss, nothing kept), one restores its starting point (reported as no change, not
   judged).
