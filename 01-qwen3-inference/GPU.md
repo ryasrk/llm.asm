@@ -83,6 +83,22 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -
 
 The engine protocol (`--serve`) is documented at the top of `01-qwen3-inference/serve.asm`.
 
+KV-cache snapshots: `SAVE <path>` writes the engine's conversation state (cached token ids + the KV
+rows of those positions only, in the build's KV format) to a file, `LOAD <path>` restores it in
+any engine with the same model and KV format, so an agent's context survives a tool call, an
+engine restart or a move to another engine without being re-prefilled; the continuation is
+bit-identical to an engine that never stopped (`scripts/test_snapshot.py`). Snapshots are
+validated like `.asmbin` files (model hash, dims, format, exact size, token ids, checksum).
+Ternary-Bonsai-1.7B, 2000-token prefix, LOAD from the page cache (best of 3):
+
+| build | snapshot | SAVE | LOAD | prefill of the same prefix |
+|---|---:|---:|---:|---:|
+| `asm-llm-gpu` (f32 KV) | 437.5 MB (224 KB/token) | 270 ms | 73 ms | 218 ms |
+| `asm-llm-gpu-kv16` | 218.8 MB (112 KB/token) | 161 ms | 41 ms | 805 ms |
+| `asm-llm-gpu-kv8` | 112.8 MB (58 KB/token) | 129 ms | 22 ms | 207 ms |
+
+`python3 scripts/test_snapshot.py --bench 2000` reproduces the table.
+
 ## Performance
 
 Ternary-Bonsai-1.7B, RTX 5060 Laptop GPU (8 GB, sm_120) under WSL2. llama.cpp is the PrismML fork

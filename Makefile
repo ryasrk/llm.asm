@@ -154,7 +154,7 @@ $(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) |
 $(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/serve.o: $(P1_DIR)/serve.asm $(SHARED_DIR)/constants.inc | $(BUILD)
+$(BUILD)/serve.o: $(P1_DIR)/serve.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
