@@ -2,6 +2,8 @@
 only write inside their worktree (bwrap: read-only filesystem except the worktree and the agent's
 own state directories)."""
 import json
+import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -112,31 +114,39 @@ ATTEMPTS ALREADY MADE IN THIS RUN (do not repeat them):
 """
 
 
+def sandbox(ws, state, secret_dirs=()):
+    """bwrap prefix shared by the CLI proposers: read-only filesystem except the worktree, its gitdir
+    (inside the main .git, so git checkout/diff work), the agent's own state paths under $HOME
+    (`state`, relative to HOME) and the GPU lock; the run's secret dirs are hidden."""
+    h = config.HOME
+    box = ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+           "--bind", str(ws), str(ws), "--die-with-parent", "--chdir", str(ws)]
+    for rel in state:
+        d = h / rel
+        if d.exists():
+            box += ["--bind", str(d), str(d)]
+    gitdir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=ws, capture_output=True,
+                            text=True).stdout.strip()
+    if gitdir:
+        box += ["--bind", gitdir, gitdir]
+    lock = h / "LLM/.gpu.lock"
+    lock.touch()
+    box += ["--bind", str(lock), str(lock)]  # shared GPU lock (flock -s for tests, flock for timing)
+    for d in secret_dirs:
+        box += ["--tmpfs", str(d)]
+    return box
+
+
 class ClaudeProposer:
     """Claude Code in headless mode inside a bwrap sandbox."""
 
     def __init__(self, model="opus", budget_usd=5.0, timeout=2400, secret_dirs=()):
         self.model, self.budget, self.timeout, self.secret = model, budget_usd, timeout, list(secret_dirs)
 
+    STATE = (".claude", ".cache", ".local/state", ".local/share/claude", ".config", ".claude.json")
+
     def cmd(self, ws, prompt, budget=None):
-        h = config.HOME
-        box = ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-               "--bind", str(ws), str(ws), "--die-with-parent", "--chdir", str(ws)]
-        for d in (h / ".claude", h / ".cache", h / ".local/state", h / ".local/share/claude", h / ".config"):
-            if d.exists():
-                box += ["--bind", str(d), str(d)]
-        if (h / ".claude.json").exists():
-            box += ["--bind", str(h / ".claude.json"), str(h / ".claude.json")]
-        gitdir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=ws, capture_output=True,
-                                text=True).stdout.strip()
-        if gitdir:  # the worktree's own index/HEAD (inside the main .git), so git checkout/diff work
-            box += ["--bind", gitdir, gitdir]
-        lock = h / "LLM/.gpu.lock"
-        lock.touch()
-        box += ["--bind", str(lock), str(lock)]  # shared GPU lock (flock -s for tests, flock for timing)
-        for d in self.secret:
-            box += ["--tmpfs", str(d)]
-        return box + ["claude", "-p", prompt, "--permission-mode", "bypassPermissions", "--model", self.model,
+        return sandbox(ws, self.STATE, self.secret) + ["claude", "-p", prompt, "--permission-mode", "bypassPermissions", "--model", self.model,
                       "--max-budget-usd", f"{budget or self.budget:.2f}", "--output-format", "json"]
 
     def propose(self, ws, task):
@@ -160,10 +170,101 @@ class ClaudeProposer:
                 err = f"proposer exited {r.returncode}: {r.stderr[-300:]}"
         notes_f = Path(ws) / config.NOTES
         notes = notes_f.read_text() if notes_f.exists() else ""
-        out = {"notes": notes, "cost_usd": cost, "returncode": r.returncode}
+        out = {"notes": notes, "cost_usd": cost, "returncode": r.returncode, "provider": "claude-code",
+               "model": self.model, "spec": f"claude-code:{self.model}"}
         if err:
             out["error"] = err
             out["fatal"] = "usage_limit" in err or "rate_limit" in err  # stop launching more proposers
+        return out
+
+
+CODEX_FATAL = re.compile(r"usage limit|rate.?limit|quota|unauthori[sz]ed|\b401\b|\b403\b|not logged in|log ?in again|"
+                         r"refresh token|token (has )?expired|authenticat|plan does not|upgrade to", re.I)
+
+
+class CodexProposer:
+    """OpenAI Codex CLI (`codex exec`, non-interactive) inside the same bwrap sandbox as Claude Code.
+
+    Codex runs with --dangerously-bypass-approvals-and-sandbox: bwrap already confines it (read-only
+    filesystem except the worktree, its gitdir, ~/.codex and the GPU lock), and Codex's own Linux
+    sandbox would have to nest inside bwrap and would block what the task needs (the GPU devices
+    and the shared GPU lock file outside the workspace). There is no approval prompt in exec mode.
+    Codex has no dollar budget flag; with a ChatGPT login it reports tokens but no price, so
+    cost_usd is 0 (labelled `cost_basis`); with an API key login the tokens are priced via
+    pricing.json (openai:<model>) when the model is listed."""
+
+    STATE = (".codex",)
+
+    def __init__(self, model=None, budget_usd=5.0, timeout=2400, secret_dirs=()):
+        self.model, self.budget, self.timeout, self.secret = model, budget_usd, timeout, list(secret_dirs)
+
+    def cmd(self, ws):
+        state = [str(Path(config.CODEX_HOME).relative_to(config.HOME))] if str(config.CODEX_HOME).startswith(
+            str(config.HOME)) else list(self.STATE)
+        c = sandbox(ws, state, self.secret) + [
+            "codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check",
+            "--dangerously-bypass-approvals-and-sandbox", "--color", "never", "-C", str(ws)]
+        if self.model:
+            c += ["-m", self.model]
+        return c + ["-"]  # the prompt comes on stdin (no argv size limit)
+
+    @staticmethod
+    def parse_events(stdout):
+        """codex exec --json events -> (usage dict, last agent message, error message or None)."""
+        usage = {"input": 0, "cached": 0, "output": 0, "reasoning": 0}
+        last, err = "", None
+        for ln in stdout.splitlines():
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            t = ev.get("type")
+            if t == "turn.completed":
+                u = ev.get("usage") or {}
+                usage["input"] += int(u.get("input_tokens") or 0)
+                usage["cached"] += int(u.get("cached_input_tokens") or 0)
+                usage["output"] += int(u.get("output_tokens") or 0)
+                usage["reasoning"] += int(u.get("reasoning_output_tokens") or 0)
+            elif t == "item.completed" and (ev.get("item") or {}).get("type") == "agent_message":
+                last = ev["item"].get("text", "")
+            elif t == "turn.failed":
+                err = str((ev.get("error") or {}).get("message") or ev.get("error") or "turn failed")
+            elif t == "error":
+                err = str(ev.get("message") or ev.get("error") or "error")
+        return usage, last, err
+
+    def propose(self, ws, task):
+        from . import providers
+        prompt = render(task)
+        (Path(ws).parent / "prompt.txt").write_text(prompt)
+        try:
+            r = subprocess.run(self.cmd(ws), input=prompt, capture_output=True, text=True, timeout=self.timeout)
+            stdout, stderr, rc = r.stdout, r.stderr, r.returncode
+        except subprocess.TimeoutExpired as e:
+            stdout = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+            stderr, rc = f"timed out after {self.timeout}s", -1
+        (Path(ws).parent / "proposer.log").write_text(stdout[-60000:] + "\n--- stderr\n" + stderr[-5000:])
+        usage, last, err = self.parse_events(stdout)
+        if err is None and rc != 0:
+            err = f"codex exited {rc}: {stderr.strip()[-300:]}"
+        model = self.model or "default"
+        cost, basis = 0.0, "chatgpt-login: tokens only, no price"
+        if os.environ.get("OPENAI_API_KEY") and self.model:  # API-key login: priced like openai:<model>
+            p = providers.price_entry(f"openai:{self.model}")
+            if p:
+                cost = providers.cost(f"openai:{self.model}", providers.Usage(usage["input"], usage["output"],
+                                                                             usage["cached"]))
+                basis = "api-key: pricing.json"
+        notes_f = Path(ws) / config.NOTES
+        out = {"notes": notes_f.read_text() if notes_f.exists() else "", "cost_usd": round(cost, 6),
+               "cost_basis": basis, "usage": usage, "returncode": rc, "provider": "codex", "model": model,
+               "spec": f"codex:{self.model}" if self.model else "codex", "last_message": last[-2000:]}
+        if err:
+            err = providers.redact(err)
+            out["error"] = f"codex error: {err[:400]}"
+            out["fatal"] = bool(CODEX_FATAL.search(err))
         return out
 
 
@@ -175,3 +276,16 @@ def parse_notes(text):
             if k.strip().lower() in ("tag", "hypothesis", "change", "measured", "result"):
                 out[k.strip().lower()] = v.strip()
     return out
+
+
+def from_spec(spec, budget_usd=5.0, secret_dirs=(), **kw):
+    """A proposer for a model spec (see providers.py): claude-code[:model], codex[:model], or any
+    API spec (ApiProposer, the tool-calling agent loop)."""
+    from . import providers
+    sp = providers.parse(spec)
+    if sp.provider == "claude-code":
+        return ClaudeProposer(model=sp.model, budget_usd=budget_usd, secret_dirs=secret_dirs)
+    if sp.provider == "codex":
+        return CodexProposer(model=sp.model, budget_usd=budget_usd, secret_dirs=secret_dirs)
+    from .agent import ApiProposer
+    return ApiProposer(sp, budget_usd=budget_usd, secret_dirs=secret_dirs, **kw)
