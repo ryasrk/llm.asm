@@ -1147,6 +1147,10 @@ def matmul_t2q(name, R, T, pre=True):
 emit(attn_part_g())
 emit(attn_part_g(kv16=True))
 emit(matvec_t2q("matvec_t2q", 4))
+# Launch-geometry contract: the host (shared/gpu.asm) reads this module global at load time and
+# launches matvec_t2q with grid = ceil(M / rows_per_block), block = threads. It must match how the
+# kernel maps rows to threads (here 8 warps x R=4 rows). Temper's judge launches it the same way.
+emit(".visible .global .align 4 .u32 matvec_t2q_geom[2] = {32, 256};")
 
 def matmul_t2q_mma(name, epi="cvt"):
     """Batched-prefill matmul on int8 tensor cores (mma.sync.m16n8k32.s8.s8.s32).

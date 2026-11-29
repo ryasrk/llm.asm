@@ -44,6 +44,25 @@ class GPU:
         chk(rc, "cuModuleLoadDataEx")
         self.fn = {}
 
+    def geom(self, name, default=(32, 256)):
+        """Launch geometry a kernel declares as `<name>_geom = {rows_per_block, threads}` (the
+        host reads the same global; see shared/gpu.asm)."""
+        if not hasattr(self, "_geom"):
+            self._geom = {}
+        if name not in self._geom:
+            p, n = C.c_uint64(), C.c_size_t()
+            if cu.cuModuleGetGlobal_v2(C.byref(p), C.byref(n), self.mod, (name + "_geom").encode()) == 0 and n.value >= 8:
+                v = (C.c_uint32 * 2)()
+                chk(cu.cuMemcpyDtoH_v2(v, p, C.c_size_t(8)), "geom")
+                self._geom[name] = (int(v[0]), int(v[1]))
+            else:
+                self._geom[name] = default
+        return self._geom[name]
+
+    def mv_launch(self, M, *args):
+        rows, threads = self.geom("matvec_t2q")
+        self.launch("matvec_t2q", (M + rows - 1) // rows, threads, *args)
+
     def f(self, name):
         if name not in self.fn:
             h = C.c_void_p()
@@ -294,7 +313,7 @@ def main():
         dxq, dxsc = g.up(interleave(q)), g.up(sc)
         y0 = rng.standard_normal(M).astype(np.float32)
         dy = g.up(y0)
-        g.launch("matvec_t2q", (M + 31) // 32, 256, P(dT), P(dxq), P(dxsc), P(dy), M, K, tstride, 1)
+        g.mv_launch(M, P(dT), P(dxq), P(dxsc), P(dy), M, K, tstride, 1)
         dots = (wq.reshape(M, -1, 32) * q.astype(np.int64).reshape(-1, 32)[None]).sum(axis=2)
         ref = y0 + (dots.astype(np.float64) * (wsc * sc[None, :]).astype(np.float64)).sum(axis=1)
         ok &= report(f"mv_t2q_{K}", g.down(dy, M), ref.astype(np.float32), 2e-6)
@@ -389,7 +408,7 @@ def main():
                 g.launch("matmul_t2q", ((n_tok + 7) // 8, (M + 31) // 32), 256,
                          P(dT), P(dxq), P(dxsc), P(dyb), M, K, tstride, acc, n_tok, ldo)
                 for i in range(n_tok):
-                    g.launch("matvec_t2q", (M + 31) // 32, 256, P(dT), P(dxq + i * K), P(dxsc + i * K // 8),
+                    g.mv_launch(M, P(dT), P(dxq + i * K), P(dxsc + i * K // 8),
                              P(dy1 + i * ldo * 4), M, K, tstride, acc)
                 ok &= same(f"b_mm{M}x{K}n{n_tok}a{acc}", g.down(dyb, n_tok * ldo), g.down(dy1, n_tok * ldo))
                 dym = g.up(y0)

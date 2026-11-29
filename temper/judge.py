@@ -168,8 +168,15 @@ class Judge:
                        "shared": [b["shared"], c["shared"]], "max_threads": [b["max_threads"], c["max_threads"]]}
             if c["local"] > b["local"]:
                 bad.append(f"{k}: local memory {b['local']} -> {c['local']} (spills)")
-            if c["max_threads"] < min(b["max_threads"], BLOCK.get(k, 256)):
-                bad.append(f"{k}: max threads {c['max_threads']} < launch block")
+            threads = c.get("geom", [0, BLOCK.get(k, 256)])[1]
+            if c["max_threads"] < threads:
+                bad.append(f"{k}: max threads {c['max_threads']} < launch block {threads}")
+            if "geom" in c or "geom" in b:
+                rows_, thr_ = c.get("geom", [0, 0])
+                rows[k]["geom"] = [b.get("geom"), c.get("geom")]
+                if not (1 <= rows_ <= 1024 and 32 <= thr_ <= 1024 and thr_ % 32 == 0):
+                    bad.append(f"{k}: declared geometry {c.get('geom')} is outside what the host accepts "
+                               "(rows 1..1024, threads 32..1024 multiple of 32; the host would ignore it)")
         if not v.gate("resources", not bad, kernels=rows, problems=bad):
             return
         # unit tests (judge copy) -------------------------------------------------------------

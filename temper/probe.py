@@ -74,6 +74,10 @@ def resources(env, ptx):
             env.tp.chk(env.tp.cu.cuFuncGetAttribute(C.byref(v), a, f), "attr")
             d[k] = v.value
         out[n] = d
+    for n in names:  # declared launch geometry (geometry contract), if any
+        p_, sz = C.c_uint64(), C.c_size_t()
+        if env.tp.cu.cuModuleGetGlobal_v2(C.byref(p_), C.byref(sz), g.mod, (n + "_geom").encode()) == 0:
+            out[n]["geom"] = list(g.geom(n))
     return out
 
 
@@ -132,8 +136,8 @@ def spec_matvec(c, bench=False):
         y0 = c.rng.standard_normal(M).astype(np.float32)
         pb, pc, blob = c.pair(y0)
         args = lambda out: (c.P(dT), c.P(dxq), c.P(dxs), c.P(out), M, K, ts, acc)  # noqa: E731
-        geo = ((M + 31) // 32, 1), 256
-        runs.append((geo, args(pb), args(pc)))
+        (rb, tb), (rc, tc) = c.gb.geom("matvec_t2q"), c.gc.geom("matvec_t2q")  # each module's declared geometry
+        runs.append(((((M + rb - 1) // rb, 1), tb), args(pb), args(pc), (((M + rc - 1) // rc, 1), tc)))
         cmp_.append((f"M{M}K{K}a{acc}", pb, pc, blob, "f32"))
     return runs, cmp_
 
@@ -246,9 +250,11 @@ def hidden(env, base, cand, kernel, seed, cases):
     res = []
     for _ in range(cases):
         runs, cmps = spec(c)
-        for (grid, block), ab, ac in runs:
+        for r in runs:
+            (grid, block), ab, ac = r[:3]
+            cgrid, cblock = r[3] if len(r) > 3 else (grid, block)
             gb.launch(kernel, grid, block, *ab)
-            gc.launch(kernel, grid, block, *ac)
+            gc.launch(kernel, cgrid, cblock, *ac)
         res += [compare(c, it) for it in cmps]
     return {"kernel": kernel, "cases": res,
             "exact": all(r["exact"] for r in res),
@@ -282,8 +288,8 @@ def bench(env, base, cand, kernel, rounds, l2_mult=4):
         runs, _ = spec(c, bench=True)
         used += max(f0 - free_mem(env), 1 << 20)
         sets.append(runs)
-    lb = [[env.bk.launcher(gb, kernel, grid, block, *ab) for (grid, block), ab, _ in runs] for runs in sets]
-    lc = [[env.bk.launcher(gc, kernel, grid, block, *ac) for (grid, block), _, ac in runs] for runs in sets]
+    lb = [[env.bk.launcher(gb, kernel, *r[0], *r[1]) for r in runs] for runs in sets]
+    lc = [[env.bk.launcher(gc, kernel, *(r[3] if len(r) > 3 else r[0]), *r[2]) for r in runs] for runs in sets]
     reps = max(reps, len(sets)) // len(sets) * len(sets)
     tm = env.bk.Timer()
     it = {"b": 0, "c": 0}

@@ -4407,6 +4407,7 @@ matvec_t2q_ST3:
     st.global.f32   [%rd14], %a3;
     ret;
 }
+.visible .global .align 4 .u32 matvec_t2q_geom[2] = {32, 256};
 
 // ----------------------------------------------------------------------------
 // matmul_t2q(W, xq, xs, out, M, K, stride, acc, N, ldo) — ternary rows x N int8

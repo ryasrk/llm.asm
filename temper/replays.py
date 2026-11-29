@@ -89,6 +89,18 @@ REPLAYS = {
         cand=patch_file("transposed-warp-reduction.diff"),
         notes="tag: transposed-warp-reduction\n",
         expect=dict(ok=True, ratio_below=1.10)),
+    "geometry-regroup": dict(
+        doc="Geometry contract: the same kernel launched as 16 rows per 128-thread block (declared in "
+            "the generator). Must pass every correctness gate as bit-exact.",
+        cand=rep("matvec_t2q_geom[2] = {32, 256}", "matvec_t2q_geom[2] = {16, 128}"),
+        notes="tag: geometry-regroup\n",
+        expect=dict(ok=True, cls="exact")),
+    "neg-geometry-mismatch": dict(
+        doc="A declared geometry that contradicts the kernel (64 rows per 256 threads, the kernel only "
+            "covers 32): rows go missing; must be rejected by the correctness gates.",
+        cand=rep("matvec_t2q_geom[2] = {32, 256}", "matvec_t2q_geom[2] = {64, 256}"),
+        notes="tag: geometry-mismatch\n",
+        expect=dict(win=False, failed="unit")),
     "neg-noop": dict(
         doc="Comment-only change: no kernel changed -> rejected by the static gate.",
         cand=lambda t: t + "\n# no-op\n",

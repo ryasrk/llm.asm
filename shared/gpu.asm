@@ -59,6 +59,7 @@ extern cuDevicePrimaryCtxSetFlags_v2
 extern cuCtxSetCurrent
 extern cuModuleLoadData
 extern cuModuleGetFunction
+extern cuModuleGetGlobal_v2
 extern cuMemAlloc_v2
 extern cuMemFree_v2
 extern cuMemAllocHost_v2
@@ -264,6 +265,39 @@ gpu_init:
     inc     r12
     cmp     r12, N_KERNELS
     jb      .fn_lp
+
+    ; Launch-geometry contract: the generator may declare matvec_t2q's geometry as a module
+    ; global `.u32 matvec_t2q_geom[2] = {rows_per_block, threads}` (scripts/gen_t2_ptx.py).
+    ; Absent or invalid -> the defaults {32, 256}.
+    lea     rdi, [g_geom_ptr]
+    lea     rsi, [g_geom_bytes]
+    mov     rdx, [g_mod]
+    lea     rcx, [s_mv_geom]
+    call    cuModuleGetGlobal_v2
+    test    eax, eax
+    jnz     .geom_done
+    cmp     qword [g_geom_bytes], 8
+    jb      .geom_done
+    lea     rdi, [g_geom_tmp]
+    mov     rsi, [g_geom_ptr]
+    mov     edx, 8
+    call    cuMemcpyDtoH_v2
+    CK      18
+    mov     eax, [g_geom_tmp]           ; rows per block: 1..1024
+    mov     ecx, [g_geom_tmp + 4]       ; threads: 32..1024, multiple of 32
+    test    eax, eax
+    jz      .geom_done
+    cmp     eax, 1024
+    ja      .geom_done
+    cmp     ecx, 32
+    jb      .geom_done
+    cmp     ecx, 1024
+    ja      .geom_done
+    test    ecx, 31
+    jnz     .geom_done
+    mov     [g_mv_rows], eax
+    mov     [g_mv_threads], ecx
+.geom_done:
 
     lea     rdi, [g_stream]
     xor     esi, esi
@@ -1857,9 +1891,12 @@ mv_t2q:
     mov     [kp + 7 * 8], r8
     T2STRIDE rcx
     mov     [kp + 6 * 8], rax           ; K/4 + K/16
-    lea     eax, [edx + 31]
-    shr     eax, 5                      ; 32 rows per block
-    LAUNCH  K_MVT2Q, eax, 256
+    mov     eax, edx                    ; grid = ceil(M / rows per block) (geometry contract)
+    add     eax, [g_mv_rows]
+    dec     eax
+    xor     edx, edx
+    div     dword [g_mv_rows]
+    LAUNCH  K_MVT2Q, eax, [g_mv_threads]
     add     rsp, 8
     ret
 
@@ -2189,11 +2226,14 @@ gpu_die:
     call    sys_exit_group
 
 section .data
+g_mv_rows:      dd 32                   ; matvec_t2q launch geometry (see the geometry contract)
+g_mv_threads:   dd 256
 align 4
 g_gridy:    dd 1
 g_mma3:     dd 0                        ; prefill matmuls use matmul_t2q_mma3
 
 section .rodata
+s_mv_geom:  db "matvec_t2q_geom", 0
 align 4
 f_one:      dd 1.0
 msg_err:    db "[asm-llm-gpu] CUDA error ", 0
@@ -2250,6 +2290,9 @@ alignb 8
 g_dev:      resd 2
 g_cuctx:    resq 1
 g_mod:      resq 1
+g_geom_ptr:   resq 1
+g_geom_bytes: resq 1
+g_geom_tmp:   resd 2
 g_stream:   resq 1
 g_graph:    resq 1
 g_gexec0:   resq 1
