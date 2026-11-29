@@ -598,8 +598,23 @@ def promote(run_id, onto="temper-dev", yes=False, settings=None, allow_preexisti
         s = settings or Settings()
         log(f"judging the combined generator against {p['onto_rev'][:10]} (full gates)")
         base_gen = sh(["git", "show", f"{p['onto_rev']}:{config.GEN}"], cwd=config.ROOT).stdout
-        judge = Judge(pdir, p["onto_rev"], base_gen, s, log)
-        v = judge.evaluate("promote", ws=ws, ws_base=p["onto_rev"])
+        ev["harness_errors"] = []
+        for attempt in range(3):
+            judge = Judge(pdir, p["onto_rev"], base_gen, s, log)
+            v = judge.evaluate("promote", ws=ws, ws_base=p["onto_rev"])
+            err = next((g for g in v.get("gates", []) if g["gate"] == "error"), None)
+            # A crash of the harness itself is not a verdict on the candidate: shared-GPU CUDA errors
+            # (the judge marks them), or an engine output that is not valid UTF-8 (e2e reads it as
+            # text; a prompt whose next token is a partial UTF-8 byte crashes the reader). Retry
+            # with a fresh judge and a fresh secret seed (new hidden shapes and KL prompts).
+            if not err or not (err.get("infrastructure") or "codec can't decode" in str(err.get("error"))):
+                break
+            ev["harness_errors"].append(str(err.get("error"))[:300])
+            log(f"harness error, not a verdict ({str(err.get('error'))[:120]}); retrying with a fresh seed")
+            judge.close()
+            judge = None
+            for sub in ("secret", "cand", "bin"):
+                shutil.rmtree(pdir / sub, ignore_errors=True)
         replicated = _replicate_regressions(judge, v, s, log)
         ev["regression_replication"] = replicated
         confirmed = bool(v["win"] or replicated.get("overturned")) and judge.confirm(v)
