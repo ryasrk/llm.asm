@@ -5,6 +5,10 @@
   python -m temper run --target K [--steps N] [--k K] [--mode parallel|sequential] [--max-parallel 3]
                        [--max-cost USD] [--flavors invariant,architecture] [--model opus] [--budget 5]
   python -m temper lessons [--prune]
+  python -m temper status [--run ID] [--json] [--all]   runs, wins, near-misses, cost, hit rates
+  python -m temper promote RUN [--onto REV] [--yes]      re-verify a run's kept commits onto REV -> promote/<run>
+  python -m temper campaign CONFIG.json [--dry-run]      bandit over (target, proposer) arms, total budget
+  python -m temper consolidate [--target K] [--spec S] [--no-llm]   per-target playbooks from the lessons
 
 run: each step asks K proposers per flavor (Harness2: K invariant + K architecture candidates).
   --mode parallel     the K x flavors proposers of a step run concurrently (at most --max-parallel at
@@ -158,6 +162,77 @@ def clean(a):
     return 0
 
 
+WORKFLOW = ("status", "promote", "campaign", "consolidate")
+
+
+def add_workflow_parsers(sub):
+    from . import workflow
+    p = sub.add_parser("status", help="overview of all runs (or one run with --run)",
+                       description="Every run in ~/LLM/temper-runs (self-tests excluded unless --all): target, "
+                       "steps, candidates, proposer cost, kept wins (commit, kernel ratios; 'withdrawn' when the "
+                       "branch no longer holds it), near-misses on the frontier, outcome histogram, branch; then "
+                       "totals, cost per kept win, ideas per target and hit rates per proposer / flavor / angle.")
+    p.add_argument("--run", help="detailed view of one run (id or unique prefix / suffix)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--all", action="store_true", help="include self-test runs")
+    p = sub.add_parser("promote", help="re-verify a run's kept commits on top of REV and make promote/<run>",
+                       description="Cherry-picks every kept commit of RUN onto a fresh worktree of --onto, re-judges "
+                       "the combined generator against REV's with the full judge (all gates, kernel A/B with "
+                       "replication, e2e, 120-prompt identity / KL), regenerates the PTX include, builds every "
+                       "variant, runs scripts/test_ptx.py and scripts/regress.py there, and only then creates the "
+                       "local branch promote/<run-id> (+ a commit with the include and a ROADMAP progress line). "
+                       "Never merges, never pushes. Evidence: <run>/promotion.json.")
+    p.add_argument("run")
+    p.add_argument("--onto", default="temper-dev", help="base revision (default: temper-dev)")
+    p.add_argument("--yes", action="store_true", help="execute (without it: show the plan and stop)")
+    p.add_argument("--allow-preexisting", action="store_true",
+                   help="tolerate regress failures that fail on --onto itself too (default: everything must pass)")
+    p = sub.add_parser("campaign", help="multi-target, multi-proposer runs under one budget (bandit)",
+                       description="CONFIG.json keys: name, targets [kernel names], proposers [specs, e.g. "
+                       f"claude-code:opus, codex, openrouter:...], max_cost (total USD), per_run_max_cost, budget "
+                       "(per proposer call), k, steps, mode, max_parallel, flavors, max_rounds, bandit {gamma, prior, "
+                       "min_rate, exhaust_rounds, seed}. Each round runs `temper run` on the (target, proposer) arm "
+                       "picked by discounted Thompson sampling on kept-win-or-near-miss per dollar over every past "
+                       "run; stops when the budget is spent or every arm looks exhausted. Writes campaign.json and "
+                       "summary.md in ~/LLM/temper-runs/campaign-<time>-<name>/.")
+    p.add_argument("config")
+    p.add_argument("--dry-run", action="store_true", help="print the allocation plan from current evidence; spend nothing")
+    p = sub.add_parser("consolidate", help="write temper/playbooks/<target>.md from the lesson files",
+                       description="Sleep-time consolidation (ACE-style playbook): what worked (with numbers), what is "
+                       "exhausted and why, open directions, measurement pitfalls, each bullet citing lesson files. "
+                       "An LLM writes it when available (providers.complete, else `claude -p` with a small budget); "
+                       "every number must occur in the source lessons, otherwise the deterministic summary is used. "
+                       "proposer prompts include the playbook in front of the raw lessons.")
+    p.add_argument("--target", help="one target (default: every target with lessons)")
+    p.add_argument("--spec", default="claude-code:sonnet", help="model spec for the LLM (default claude-code:sonnet)")
+    p.add_argument("--max-usd", type=float, default=0.5, help="LLM budget per playbook")
+    p.add_argument("--no-llm", action="store_true", help="deterministic summary only")
+    return workflow
+
+
+def workflow_cmd(a):
+    import json
+    from . import workflow
+    if a.cmd == "status":
+        if a.run:
+            r = workflow.load_run(workflow._run_dir(a.run))
+            print(json.dumps(r, indent=1, default=str) if a.json else workflow.render_run(r))
+        else:
+            d = workflow.collect(include_selftest=a.all)
+            print(json.dumps(d, indent=1, default=str) if a.json else workflow.render_status(d))
+        return 0
+    if a.cmd == "promote":
+        return workflow.promote(a.run, onto=a.onto, yes=a.yes, allow_preexisting=a.allow_preexisting)
+    if a.cmd == "campaign":
+        workflow.campaign(a.config, dry_run=a.dry_run)
+        return 0
+    if a.cmd == "consolidate":
+        targets = [a.target] if a.target else workflow.targets_with_lessons()
+        res = [workflow.consolidate(t, spec=a.spec, max_usd=a.max_usd, use_llm=not a.no_llm) for t in targets]
+        print(f"total LLM cost ${sum(r['cost'] for r in res if r):.2f}")
+        return 0 if all(res) else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="temper", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -184,7 +259,10 @@ def main(argv=None):
     sub.add_parser("clean", help="remove worktrees of finished runs (never live ones)")
     p = sub.add_parser("lessons")
     p.add_argument("--prune", action="store_true")
+    add_workflow_parsers(sub)
     a = ap.parse_args(argv)
+    if a.cmd in WORKFLOW:
+        return workflow_cmd(a)
     if a.cmd == "selftest":
         return selftest(a)
     if a.cmd == "gate":

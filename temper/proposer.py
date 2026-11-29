@@ -105,7 +105,7 @@ ARCHITECTURE PACK:
 {(config.KNOWLEDGE / 'sm120.md').read_text()}
 
 LESSONS FROM EARLIER ATTEMPTS (evidence, newest per technique):
-{lessons.summary(k)}
+{lessons.prompt_block(k)}
 
 ATTEMPTS ALREADY MADE IN THIS RUN (do not repeat them):
 {task.get('history') or '(none)'}

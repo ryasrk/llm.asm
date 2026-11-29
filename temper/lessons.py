@@ -21,6 +21,7 @@ from pathlib import Path
 from . import config
 
 MAX_PER_KEY = 5
+PLAYBOOKS = config.ROOT / "temper/playbooks"   # consolidated per-target playbooks (temper consolidate)
 FM = re.compile(r"^---\n(.*?)\n---\n(.*)$", re.S)
 
 
@@ -54,6 +55,22 @@ def summary(target=None, limit=40):
                      f". Latest ({last.get('target')}, {last.get('outcome')}): {last.get('evidence')}. "
                      f"{last['text'][:300]}")
     return "\n".join(lines[:limit]) or "(no lessons yet)"
+
+
+def playbook(target, d=None):
+    """The consolidated playbook for a target (temper/playbooks/<target>.md), or None."""
+    f = Path(d or PLAYBOOKS) / f"{target}.md"
+    return f.read_text().strip() if f.exists() else None
+
+
+def prompt_block(target):
+    """Lessons for the proposer prompt: the target's playbook (if consolidated) in front of the raw
+    per-technique summary, which stays as the evidence and covers lessons newer than the playbook."""
+    pb = playbook(target)
+    raw = summary(target)
+    if not pb:
+        return raw
+    return f"PLAYBOOK (consolidated by `temper consolidate`; cites the lesson files):\n{pb}\n\nRAW LESSONS:\n{raw}"
 
 
 def slug(x):
