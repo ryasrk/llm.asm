@@ -81,6 +81,61 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -
   only prefills the new turn. An engine that dies is restarted.
 - `--bin build/asm-llm` (with `--threads`) serves from the CPU build instead.
 
+### Responses API (`/v1/responses`)
+
+For clients that only speak the OpenAI Responses API (Codex CLI, OpenCode, ...). A request is
+translated to the same chat path as `/v1/chat/completions` (same template, sampling, JSON grammar).
+
+```bash
+curl -s localhost:8080/v1/responses -H 'Content-Type: application/json' -d '{
+  "instructions": "Be brief.", "input": "Hello!", "max_output_tokens": 64, "stream": true}'
+```
+
+- `POST /v1/responses`, `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`.
+- `input`: a string, or items: messages (`user` / `assistant` / `system` / `developer`, content a
+  string or `input_text` / `output_text` parts), `function_call`, `function_call_output`
+  (and `custom_tool_call` / `custom_tool_call_output`); `reasoning` items are skipped.
+  `instructions` and every system / developer message are joined into the one system prompt.
+- `tools` (flat `{"type": "function", "name", "description", "parameters"}`; non-function tools
+  are ignored), `tool_choice` (`auto` / `none` / `required` / `{"type": "function", "name"}`).
+  With `required` or a named function the call is grammar-constrained (a single or named tool:
+  only its arguments object is generated), so it is always a well-formed `function_call`.
+- `max_output_tokens`, `temperature`, `top_p` (also `seed`, `stop`, `repetition_penalty`),
+  `text.format` `json_object` / `json_schema` (JSON mode above), `reasoning` (any effort except
+  `none` / `minimal` turns on Qwen3 thinking; returned as a `reasoning` item with `summary_text`),
+  `metadata`, `store`, `previous_response_id`.
+- Output: `message` items with `output_text` parts, `function_call` items (`call_id`, `name`,
+  `arguments`), `output_text`, `usage` (`input_tokens`, `output_tokens`, `total_tokens`,
+  `input_tokens_details.cached_tokens`, `output_tokens_details.reasoning_tokens`).
+  `status` is `incomplete` with `incomplete_details.reason = "max_output_tokens"` when cut off.
+- `stream: true`: SSE with typed events (`event:` + `data:`, each with `sequence_number`):
+  `response.created`, `response.in_progress`, `response.output_item.added`,
+  `response.content_part.added`, `response.output_text.delta`, `response.output_text.done`,
+  `response.content_part.done`, `response.output_item.done` (reasoning items:
+  `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` / `.done`,
+  `response.reasoning_summary_part.done`; function calls: `response.function_call_arguments.delta`
+  / `.done`), then `response.completed` (or `response.incomplete` / `response.failed`).
+- Responses are kept in memory (`--max-stored-responses`, default 256, oldest dropped) unless
+  `store: false`; `previous_response_id` prepends the stored conversation (its `instructions` do not
+  carry over, as in the OpenAI API), and the KV prefix cache makes the continuation cheap.
+- Not supported: images / files in the input, built-in tools, `background`, `include`,
+  `truncation: "auto"` (a prompt over the context is a 400), and streaming a stored response.
+- Tests (CPU build + SmolLM2-135M, no GPU): `python3 scripts/test_server_responses.py`.
+
+Codex CLI (`~/.codex/config.toml`, or a separate `CODEX_HOME`); its prompt is about 6.5K tokens, so
+use `--ctx 8192` or more:
+
+```toml
+model = "tb17"                      # any name; the server serves its one model
+model_reasoning_effort = "minimal"  # thinking off: small models put tool calls inside <think>
+model_provider = "llmasm"
+
+[model_providers.llmasm]
+name = "llm.asm"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+```
+
 The engine protocol (`--serve`) is documented at the top of `01-qwen3-inference/serve.asm`.
 
 ## Performance
