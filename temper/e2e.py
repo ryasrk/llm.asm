@@ -14,7 +14,11 @@ PF = re.compile(r"prefill:\s*(\d+) tok in ([\d.]+) ms \(([\d.]+) tok/s")
 DEC = re.compile(r"decode\s*:\s*(\d+) tok in ([\d.]+) ms \(([\d.]+) tok/s")
 
 
-def run(binary, args, timeout=600):
+def run(binary, args, timeout=600, lock=True):
+    if lock:  # engine runs share the GPU with other correctness work, never with a measurement
+        from .util import gpu_lock
+        with gpu_lock(shared=True):
+            return run(binary, args, timeout, lock=False)
     r = subprocess.run([str(binary), "-m", str(config.MODEL), *map(str, args)], capture_output=True, text=True,
                        timeout=timeout)
     if r.returncode != 0:
@@ -117,10 +121,11 @@ def speed(binary, corpus, lens, decode_n=128):
     out = {}
     for L in lens:
         toks = corpus.ids[1000:1000 + L]
-        m = PF.search(run(binary, ["--raw", "--tokens", ",".join(map(str, toks)), "-n", "1", "-c", "4096"]))
+        m = PF.search(run(binary, ["--raw", "--tokens", ",".join(map(str, toks)), "-n", "1", "-c", "4096"],
+                          lock=False))
         out[f"pf{L}"] = float(m.group(3)) if m else 0.0
     m = DEC.search(run(binary, ["--raw", "--tokens", ",".join(map(str, corpus.ids[5000:5064])), "-n", decode_n,
-                                "-c", "4096"]))
+                                "-c", "4096"], lock=False))
     out["decode"] = float(m.group(3)) if m else 0.0
     return out
 

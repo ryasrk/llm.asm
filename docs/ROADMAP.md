@@ -26,7 +26,7 @@ Order agreed so far: R1 -> R2 -> R10 (Temper). The rest are candidates.
 | ID | Task | Status | Size | Acceptance |
 |---|---|---|---|---|
 | R1 | **Agent-aware KV engine**: keep a session's KV pinned across tool calls; save/restore KV snapshots to disk (`--serve` commands); optional compressed snapshots | todo | S-M | multi-turn tool loop never re-prefills the shared prefix; snapshot restore gives bit-identical next-token logits; snapshot size and load time measured |
-| R2 | **`/v1/responses` in `scripts/server.py`** (text, streaming, tools, `previous_response_id`) | todo | S | Codex CLI and OpenCode run a tool-using task against llm.asm; server tests cover the endpoint |
+| R2 | **`/v1/responses` in `scripts/server.py`** (text, streaming, tools, `previous_response_id`) | done | S | Codex CLI and OpenCode run a tool-using task against llm.asm; server tests cover the endpoint |
 | R3 | **4-bit V KV cache (k8v4)**, `make gpu-kv4`: rotated 4-bit V with per-row norm, rotate-q trick, decode + prefill attention on packed data | todo | M | PPL 20x512 and 2x4096 within noise of kv8; prefill KL within noise; decode at 8K >= kv8; 128K fits in <= 6.5 GB |
 | R4 | **Context cap 32K -> 131,072**: RING_SLOTS, clean OOM message, YaRN factor override | todo | S | runs at 64K / 100K / 128K (kv8 or kv4); fails cleanly when VRAM is short |
 | R5 | **Long-context quality check** past 32K (wikitext-2 test ~280K tokens): PPL at 32K / 64K / 100K / 128K | todo | S | numbers recorded; decide whether >32K is useful for this model |
@@ -54,6 +54,8 @@ Optional cleanup: drop the test-only `attn_prefill_tc` / `attn_prefill_tc8` from
 
 Newest first. One line per meaningful step: date, ID, what changed, commit.
 
+- 2026-11-29 — R2 done (parallel agent): `/v1/responses` (+ GET/DELETE stored responses, streaming events, function tools, previous_response_id, JSON formats, reasoning items) over the chat-completions core; 15 tests; Codex CLI 0.172 tool round trip works against tb17 on the GPU (`model_reasoning_effort = "minimal"`); fixed a split-`<think>` streaming leak (`6fa861a`..`64d2c12`).
+- 2026-11-29 — R10: launch-geometry contract for matvec_t2q (`f70a06c`); read-only DRAM ceiling measured at 333 GB/s (needs >= 416 blocks in flight).
 - 2026-11-29 — R10: Temper run 2 (matvec_t2q, 2 steps): nothing kept; 4 DRAM-efficiency ideas measured as no gain and recorded. Judge hardened: replicated kernel wins, two-estimator e2e guard, negative lessons kept.
 - 2026-11-29 — R10: Temper run 1 (matvec_t2q): kept a x1.28 'win' that was a warm-L2 benchmark artifact (x1.0 from DRAM); benchmark now DRAM-resident, artifact added to the self-test, branch dropped.
 - 2026-11-29 — R10: Temper milestone 1 built (`temper/`: judge with 8 gates, sandboxed proposers, replays self-test, lessons seeded from manual history).

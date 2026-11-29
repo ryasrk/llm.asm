@@ -48,7 +48,7 @@ def probe(scripts, mode, *args, timeout=1800):
 
 def _probe(scripts, mode, *args, timeout=1800):
     r = sh([config.PY, config.ROOT / "temper/probe.py", mode, "--scripts", scripts, *args], check=False,
-           timeout=timeout)
+           timeout=timeout, gpu=mode != "bench")  # bench already holds the exclusive lock
     if "@@JSON@@" not in r.stdout:
         raise RuntimeError(f"probe {mode} failed ({r.returncode}): {r.stdout[-800:]}{r.stderr[-1500:]}")
     return json.loads(r.stdout.split("@@JSON@@", 1)[1])
@@ -180,7 +180,8 @@ class Judge:
         if not v.gate("resources", not bad, kernels=rows, problems=bad):
             return
         # unit tests (judge copy) -------------------------------------------------------------
-        r = sh([config.PY, self.scripts / "test_ptx.py", self.kernels_ptx, inc_path], check=False, timeout=1800)
+        r = sh([config.PY, self.scripts / "test_ptx.py", self.kernels_ptx, inc_path], check=False, timeout=1800,
+               gpu=True)
         fails = [ln.strip() for ln in r.stdout.splitlines() if "FAIL" in ln][:20]
         (cdir / "test_ptx.log").write_text(r.stdout + r.stderr)
         if not v.gate("unit", r.returncode == 0 and "ALL PASS" in r.stdout, failures=fails,
