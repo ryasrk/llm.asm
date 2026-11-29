@@ -6,6 +6,7 @@ each probed in parallel, composition, an evidence library) and from tree-search 
 (Kernel Forge: a frontier of promising states, the next step expands the best one), with the part
 Harness2 lacks: a hard verifier for every decision. See search.py.
 """
+import os
 import time
 from pathlib import Path
 
