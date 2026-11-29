@@ -13,6 +13,8 @@ Checks (each binary that exists in build/ is tested):
   ppl      wikitext-2 perplexity over a few 512-token chunks within --ppl-tol of the recorded value.
   kernels  scripts/test_ptx.py (GPU kernel unit tests).
   arch     scripts/test_arch.py (tied/untied, QK-norm, ternary, YaRN tiny models vs NumPy).
+  snapshot scripts/test_snapshot.py (--serve SAVE / LOAD: bit-identical continuation after a restart,
+           invalid snapshot files rejected).
   fuzz     scripts/fuzz_asmbin.py (corrupted model files never crash the loader); --fuzz to enable.
 Exit status 0 only if every check that ran passed.
 """
@@ -152,6 +154,16 @@ def main():
                                capture_output=True, text=True)
             fails = [ln.split()[0] for ln in r.stdout.splitlines() if "FAIL" in ln and "|" in ln]
             record("arch/variants", r.returncode == 0, "7 variants ok" if r.returncode == 0 else f"failed: {fails}")
+
+        # ---- KV-cache snapshots (--serve SAVE / LOAD)
+        if "snapshot" not in skip:
+            print("KV-cache snapshots (SAVE / LOAD round trip, invalid files)")
+            snap_bins = [n for n in ("asm-llm", "asm-llm-ref", "asm-llm-gpu", "asm-llm-gpu-kv8", "asm-llm-gpu-kv16")
+                         if os.path.exists(os.path.join(ROOT, "build", n))]
+            r = subprocess.run([PY, os.path.join(ROOT, "scripts", "test_snapshot.py"), "--bins", ",".join(snap_bins),
+                                "--gpu-model", a.model, "--no-lock"], capture_output=True, text=True)
+            last = [ln for ln in r.stdout.splitlines() if "snapshot checks passed" in ln]
+            record("snapshot/roundtrip", r.returncode == 0, last[0].strip() if last else (r.stderr or r.stdout)[-300:])
 
         # ---- loader fuzzing
         if a.fuzz and "asm-llm" in bins:

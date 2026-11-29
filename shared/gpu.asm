@@ -698,6 +698,107 @@ gpu_init:
     ret
 
 ; ----------------------------------------------------------------------------
+; KV-cache snapshots (serve.asm SAVE / LOAD). Self-contained: only reads the
+; KV allocation variables above and copies on g_stream.
+;
+; rax = gpu_kv_desc(rdi = out[8 qwords]): waits for g_stream, then fills
+;   [0] K cache device base   [8] V cache device base   [16] bytes per layer
+;   [24] format (0 = f32, 1 = f16, 2 = int8 + f32 row scales)
+;   [32] K scales base  [40] V scales base  [48] scale bytes per layer (int8 only, else 0)
+;   [56] pinned staging buffer (allocated once), [64] its size: max(KV_STAGE_MIN,
+;   max_seq * head_dim * 4) bytes, so one head's rows of a layer always fit
+; Returns 0 or the CUresult.
+; ----------------------------------------------------------------------------
+%define KV_STAGE_MIN (64 << 20)
+global gpu_kv_desc
+global gpu_kv_copy
+global gpu_kv_sync
+gpu_kv_desc:
+    push    rbx
+    mov     rbx, rdi
+    mov     rdi, [g_stream]
+    call    cuStreamSynchronize
+    test    eax, eax
+    jnz     .ret
+    cmp     qword [g_kv_stage], 0
+    jne     .have_stage
+    lea     rax, [rel g_ctx]
+    mov     rsi, [rax + CTX_MAX_SEQ]
+    imul    rsi, [rax + CTX_HEAD_DIM]
+    shl     rsi, 2
+    mov     eax, KV_STAGE_MIN
+    cmp     rsi, rax
+    cmovb   rsi, rax
+    mov     [g_kv_stage_sz], rsi
+    lea     rdi, [g_kv_stage]
+    call    cuMemAllocHost_v2
+    test    eax, eax
+    jnz     .ret
+.have_stage:
+    mov     rax, [g_dkc]
+    mov     [rbx], rax
+    mov     rax, [g_dvc]
+    mov     [rbx + 8], rax
+    mov     rax, [g_kvl]
+    mov     [rbx + 16], rax
+    mov     eax, [g_kv16]
+    mov     [rbx + 24], rax
+    xor     eax, eax
+    mov     [rbx + 32], rax
+    mov     [rbx + 40], rax
+    mov     [rbx + 48], rax
+%ifdef KV8
+    mov     rax, [g_dks]
+    mov     [rbx + 32], rax
+    mov     rax, [g_dvs]
+    mov     [rbx + 40], rax
+    mov     rax, [g_ksl]
+    mov     [rbx + 48], rax
+%endif
+    mov     rax, [g_kv_stage]
+    mov     [rbx + 56], rax
+    mov     rax, [g_kv_stage_sz]
+    mov     [rbx + 64], rax
+    xor     eax, eax
+.ret:
+    pop     rbx
+    ret
+
+; rax = gpu_kv_copy(rdi = dst, rsi = src, rdx = bytes, ecx = 0: device -> host,
+; 1: host -> device, 3: host -> device without waiting). Ordered on g_stream;
+; complete on return unless async (then gpu_kv_sync before the host buffer is
+; reused). Pinned host buffers: no kernel ever touches host memory.
+; Returns 0 or the CUresult.
+gpu_kv_copy:
+    push    rbx
+    mov     ebx, ecx
+    mov     rcx, [g_stream]
+    test    ebx, ebx
+    jnz     .h2d
+    call    cuMemcpyDtoHAsync_v2
+    jmp     .sync
+.h2d:
+    call    cuMemcpyHtoDAsync_v2
+.sync:
+    test    eax, eax
+    jnz     .ret
+    test    ebx, 2
+    jnz     .ret
+    mov     rdi, [g_stream]
+    call    cuStreamSynchronize
+.ret:
+    pop     rbx
+    ret
+
+; rax = gpu_kv_sync(): wait for the queued snapshot copies
+gpu_kv_sync:
+    sub     rsp, 8
+    mov     rdi, [g_stream]
+    call    cuStreamSynchronize
+    add     rsp, 8
+    ret
+
+; ----------------------------------------------------------------------------
 ; gpu_capture(edi = mode 0/1/2 (see gpu_enqueue), rsi = &CUgraphExec out)
 ; ----------------------------------------------------------------------------
 gpu_capture:
@@ -2392,3 +2493,5 @@ g_dvs:      resq 1
 g_ksl:      resq 1
 g_ks_l:     resq 1
 g_vs_l:     resq 1
+g_kv_stage: resq 1                      ; pinned staging buffer of gpu_kv_desc (snapshots)
+g_kv_stage_sz: resq 1
