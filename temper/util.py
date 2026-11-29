@@ -16,7 +16,10 @@ def env(extra=None):
     return e
 
 
-def sh(cmd, cwd=None, check=True, timeout=None, input=None, extra_env=None):
+def sh(cmd, cwd=None, check=True, timeout=None, input=None, extra_env=None, gpu=False):
+    if gpu:
+        with gpu_lock(shared=True):
+            return sh(cmd, cwd, check, timeout, input, extra_env)
     r = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, timeout=timeout,
                        input=input, env=env(extra_env))
     if check and r.returncode != 0:
@@ -41,13 +44,18 @@ GPU_LOCK = Path.home() / "LLM/.gpu.lock"
 
 
 class gpu_lock:
-    """Exclusive lock for timing measurements: correctness tests may share the GPU, benchmarks may
-    not. Shell users: `flock ~/LLM/.gpu.lock <command>`."""
+    """Readers-writer lock on the GPU. Timing measurements take it exclusive (the GPU must be idle
+    or the numbers are wrong); every other GPU use (tests, engine runs) takes it shared, so those may
+    overlap each other but never a measurement. Shell: `flock -s ~/LLM/.gpu.lock cmd` for GPU work,
+    `flock ~/LLM/.gpu.lock cmd` for benchmarks."""
+
+    def __init__(self, shared=False):
+        self.shared = shared
 
     def __enter__(self):
         import fcntl
-        self.f = open(GPU_LOCK, "w")
-        fcntl.flock(self.f, fcntl.LOCK_EX)
+        self.f = open(GPU_LOCK, "a")
+        fcntl.flock(self.f, fcntl.LOCK_SH if self.shared else fcntl.LOCK_EX)
         return self
 
     def __exit__(self, *a):
