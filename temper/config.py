@@ -1,0 +1,44 @@
+"""Paths and thresholds. Every threshold is a Settings field so a run records what it used."""
+import os
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent          # the trusted repo Temper runs from
+HOME = Path.home()
+TOOL_PATH = str(HOME / ".local/pkgroot/usr/bin")        # make / nasm on this machine (no system packages)
+_VENV = HOME / "LLM/.venv/bin/python"
+PY = str(_VENV) if _VENV.exists() else sys.executable    # needs numpy + tokenizers
+RUNS = Path(os.environ.get("TEMPER_RUNS", HOME / "LLM/temper-runs"))
+MODEL = ROOT / "models/tb17-q8_0-yarn.asmbin"
+TOKENIZER = ROOT / "models/tb17-q2/tokenizer.json"
+WIKI = HOME / "LLM/eval/data/wikitext-2-raw/wiki.test.raw"
+
+GEN = "scripts/gen_t2_ptx.py"          # the only file a proposer may change
+INC = "shared/kernels_t2.ptx.inc"      # generated from GEN; never edited directly
+NOTES = "TEMPER_NOTES.md"              # proposer's rationale (untracked, allowed)
+ALLOWED = {GEN}
+LESSONS = ROOT / "temper/lessons"
+KNOWLEDGE = ROOT / "temper/knowledge"
+
+
+@dataclass
+class Settings:
+    margin: float = 0.02          # kernel speed win: median base/cand time ratio >= 1 + margin
+    win_frac: float = 0.75        # ... and the candidate is faster in at least this share of rounds
+    bench_rounds: int = 12        # interleaved A/B rounds per kernel
+    e2e_rounds: int = 4           # interleaved end-to-end runs per metric (compared best-of-N)
+    e2e_tol: float = 0.05         # end-to-end metrics may not drop by more than this (noise is ~±5-10%)
+    e2e_lens: tuple = (512, 1500)
+    hidden_cases: int = 6         # random shapes per changed kernel (seeded by the secret)
+    tol_rel: dict = field(default_factory=lambda: {   # tolerance class: max error / max |base|
+        "matvec_t2q": 1e-5, "matmul_t2q_mma3": 1e-5, "matmul_t2q_glu": 1e-5, "attn_prefill_tcq": 2e-3})
+    kl_quick: int = 24            # prompts for the screening KL gate
+    kl_full: int = 120            # prompts before a change is kept
+    kl_rel: float = 0.25          # mean KL may grow by at most 25% ...
+    kl_abs: float = 2e-5          # ... plus this (the per-build noise floor)
+    tie_gap: float = 0.1          # a new top-1 flip is tolerated only if the ref's top-2 gap is below this
+    golden_n: int = 32            # greedy tokens compared for bit-exact candidates
+
+    def dict(self):
+        return asdict(self)

@@ -1,0 +1,54 @@
+diff --git a/scripts/gen_t2_ptx.py b/scripts/gen_t2_ptx.py
+index fab9c1a..3503b30 100644
+--- a/scripts/gen_t2_ptx.py
++++ b/scripts/gen_t2_ptx.py
+@@ -943,6 +943,49 @@ def matvec_t2q(name, R, noalloc=False):
+     a(f"""    add.u32         %r10, %r10, 512;
+     bra             {name}_LOOP;
+ {name}_DONE:""")
++    if R == 4:
++        # Transposed butterfly: same xor-16,8,4,2,1 tree per row (bit-identical, fadd commutes),
++        # but each step only ships the rows the partner keeps: 6 shuffles instead of 20.
++        # Row 2*bit4+bit3 ends in lane 8*row; lanes 0,8,16,24 store in parallel.
++        a(f"""    .reg .pred  %pb<2>;
++    and.b32         %r14, %r3, 16;
++    setp.ne.u32     %pb0, %r14, 0;
++    selp.f32        %f0, %a0, %a2, %pb0;        // send
++    selp.f32        %f1, %a1, %a3, %pb0;
++    selp.f32        %f2, %a2, %a0, %pb0;        // keep
++    selp.f32        %f3, %a3, %a1, %pb0;
++    shfl.sync.bfly.b32 %f0, %f0, 16, 31, -1;
++    shfl.sync.bfly.b32 %f1, %f1, 16, 31, -1;
++    add.f32         %f2, %f2, %f0;
++    add.f32         %f3, %f3, %f1;
++    and.b32         %r14, %r3, 8;
++    setp.ne.u32     %pb1, %r14, 0;
++    selp.f32        %f0, %f2, %f3, %pb1;
++    selp.f32        %a0, %f3, %f2, %pb1;
++    shfl.sync.bfly.b32 %f0, %f0, 8, 31, -1;
++    add.f32         %a0, %a0, %f0;""")
++        for sh in (4, 2, 1):
++            a(f"    shfl.sync.bfly.b32 %f5, %a0, {sh}, 31, -1;\n    add.f32         %a0, %a0, %f5;")
++        a(f"""    and.b32         %r14, %r3, 7;
++    setp.ne.u32     %p, %r14, 0;
++    @%p ret;
++    shr.u32         %r14, %r3, 3;
++    add.u32         %r21, %r6, %r14;
++    setp.ge.u32     %p, %r21, %r7;
++    @%p ret;
++    ld.param.u64    %rd13, [pOut];
++    ld.param.u32    %r12, [pAcc];
++    mul.wide.u32    %rd14, %r21, 4;
++    add.u64         %rd14, %rd13, %rd14;
++    setp.eq.u32     %p, %r12, 0;
++    @%p bra         {name}_ST;
++    ld.global.f32   %f6, [%rd14];
++    add.f32         %a0, %a0, %f6;
++{name}_ST:
++    st.global.f32   [%rd14], %a0;
++    ret;
++}}""")
++        return "\n".join(t)
+     for r in range(R):
+         for sh in (16, 8, 4, 2, 1):
+             a(f"    shfl.sync.bfly.b32 %f5, %a{r}, {sh}, 31, -1;\n    add.f32         %a{r}, %a{r}, %f5;")
