@@ -16,6 +16,7 @@ Measurement
 """
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -47,8 +48,13 @@ def probe(scripts, mode, *args, timeout=1800):
 
 
 def _probe(scripts, mode, *args, timeout=1800):
-    r = sh([config.PY, config.ROOT / "temper/probe.py", mode, "--scripts", scripts, *args], check=False,
-           timeout=timeout, gpu=mode != "bench")  # bench already holds the exclusive lock
+    for attempt in range(4):
+        r = sh([config.PY, config.ROOT / "temper/probe.py", mode, "--scripts", scripts, *args], check=False,
+               timeout=timeout, gpu=mode != "bench")  # bench already holds the exclusive lock
+        transient = re.search(r"CUDA_ERROR_(UNKNOWN|OUT_OF_MEMORY|DEVICE_UNAVAILABLE)|failed: (999|2|46) ", r.stderr)
+        if "@@JSON@@" in r.stdout or not transient or attempt == 3:
+            break
+        time.sleep(5 * (attempt + 1))
     if "@@JSON@@" not in r.stdout:
         raise RuntimeError(f"probe {mode} failed ({r.returncode}): {r.stdout[-800:]}{r.stderr[-1500:]}")
     return json.loads(r.stdout.split("@@JSON@@", 1)[1])
@@ -123,7 +129,10 @@ class Judge:
         try:
             self._evaluate(v, cdir, ws, gen_text, ws_base, bench)
         except Exception as e:  # a crash in a gate rejects the candidate, never the run
-            v.gate("error", False, error=str(e)[-2000:])
+            infra = bool(re.search(r"CUDA error (999|2|46|201)\b|CUDA_ERROR_(UNKNOWN|OUT_OF_MEMORY)", str(e)))
+            v.gate("error", False, error=str(e)[-2000:], infrastructure=infra)
+            if infra:  # not the candidate's fault: say so, so a caller can re-evaluate it
+                v["decision"] = "infrastructure error (shared GPU), not a verdict on the candidate"
         v["seconds"] = round(time.time() - v["started"], 1)
         wjson(cdir / "verdict.json", v)
         self.log(f"{cid}: {'WIN' if v['win'] else ('pass' if v['ok'] else 'REJECT at ' + v.get('failed', '?'))}"

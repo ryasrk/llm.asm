@@ -20,7 +20,15 @@
 ;   <constrained> (optional 9th field, 0/1): before every token the engine prints
 ;     C <n> <id_1> <logit_1> ... <id_n> <logit_n>   (top 64 by penalized logit, logits in 1e-6)
 ;   and reads back "S <id>": the token to emit (the client enforces a grammar).
-; Other commands: R (drop the KV prefix cache), Q (quit).
+; Other commands: R (drop the KV prefix cache), Q (quit),
+;   SAVE <path>   write a snapshot of the conversation state (cached ids + their KV rows)
+;     -> SAVED <n_pos> <file_bytes> <us>
+;   LOAD <path>   restore one (same model and KV format; any -c >= n_pos); the next G reuses
+;     the restored prefix exactly as if it had just been computed
+;     -> LOADED <n_pos> <file_bytes> <us>
+;   (path = rest of the line; errors -> X <message>. A LOAD rejected on its header leaves
+;   the engine as it was; one failing in the payload (short read, checksum) drops the
+;   prefix cache, as R. File format: see "KV-cache snapshots" below.)
 ;
 ; Generation itself is run_tokens (main.asm) with hooks: serve_emit replaces
 ; the text output, serve_pick replaces token selection when a repetition
@@ -54,8 +62,16 @@ extern argmax_f32
 extern sample_top_p
 extern softmax_avx2
 extern log_f64
+extern sys_openat_ro
+extern sys_openat_wr
+extern sys_close
+extern sys_fstat
+extern sys_clock_ns
 %ifdef GPU
 extern gpu_fetch_logits
+extern gpu_kv_desc
+extern gpu_kv_copy
+extern gpu_kv_sync
 %endif
 
 global serve_main
@@ -138,6 +154,24 @@ serve_main:
     je      .gen
     test    al, al
     jz      .req_lp                     ; empty line
+    mov     eax, [rsi]
+    lea     rdi, [rsi + 4]              ; path = rest of the line after one space
+    cmp     byte [rdi], 0
+    je      .snap_cmd                   ; (no path: rejected by snap_save / snap_load)
+    cmp     byte [rdi], ' '
+    jne     .unknown
+    inc     rdi
+.snap_cmd:
+    cmp     eax, 'SAVE'
+    jne     .not_save
+    call    snap_save
+    jmp     .req_lp
+.not_save:
+    cmp     eax, 'LOAD'
+    jne     .unknown
+    call    snap_load
+    jmp     .req_lp
+.unknown:
     lea     rsi, [rel err_cmd]
     call    out_error
     jmp     .req_lp
@@ -744,6 +778,833 @@ seen_add:
     ret
 
 ; ----------------------------------------------------------------------------
+; KV-cache snapshots: SAVE <path> / LOAD <path>
+;
+; File (little-endian): a 128-byte header, then the payload
+;   u32 cached token ids [n]
+;   K rows, then V rows: for layer l, for kv head h: rows of positions [0, n)
+;     (head_dim elements each: f32, f16 or int8 = the engine's KV format)
+;   int8 only: K row scales, then V row scales (f32), same l / h / pos order
+; Header: 0 magic "ASKV", 4 version, 8 KV format (0 f32, 1 f16, 2 int8),
+;   12 header bytes (128), 16 dim, 20 hidden_dim, 24 n_layers, 28 n_heads,
+;   32 n_kv_heads, 36 head_dim, 40 vocab (u32 each), 44 zero,
+;   48 u64 model hash (FNV-1a of the .asmbin header + the first 64 KB of the
+;   layer weights), 56 u64 n, 64 u64 payload bytes, 72 u64 payload checksum,
+;   80..127 zero.
+; The rows are copied from / to the engine's own cache (device memory through
+; a pinned staging buffer in the GPU builds); positions >= n are not touched.
+; ----------------------------------------------------------------------------
+%define SNAP_MAGIC      0x564B5341      ; "ASKV"
+%define SNAP_VERSION    1
+%define SNAP_HDR        128
+%define SNAP_MHASH_MAX  65536
+%define SYS_pwrite64    18
+%define HASH_P          0x9E3779B97F4A7C15
+
+; snap_save(rdi = path): writes the snapshot, prints "SAVED ..." or "X ..."
+snap_save:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi                    ; path
+    mov     r14, -1                     ; fd
+    lea     r15, [rel err_snap_path]
+    cmp     byte [r12], 0
+    je      .fail
+    call    sys_clock_ns
+    mov     r13, rax                    ; t0
+    call    snap_prepare
+    mov     r15, rax
+    test    rax, rax
+    jnz     .fail
+    mov     rdi, [rel s_cache_len]
+    call    snap_header
+    mov     rdi, r12
+    call    sys_openat_wr
+    lea     r15, [rel err_snap_create]
+    test    rax, rax
+    js      .fail
+    mov     r14, rax
+    mov     [rel s_sfd], rax
+    mov     qword [rel s_sdir], 0
+    mov     edi, r14d
+    lea     rsi, [rel s_hdr]
+    mov     edx, SNAP_HDR
+    call    sys_write_all
+    lea     r15, [rel err_snap_write]
+    test    rax, rax
+    jnz     .fail
+    call    hash_init
+    mov     rdi, [rel s_cache]
+    call    snap_payload
+    mov     r15, rax
+    test    rax, rax
+    jnz     .fail
+    call    hash_final
+    mov     [rel s_hdr + 72], rax
+    mov     edi, r14d                   ; header again, with the checksum
+    lea     rsi, [rel s_hdr]
+    mov     edx, SNAP_HDR
+    xor     r10d, r10d
+    mov     eax, SYS_pwrite64
+    syscall
+    lea     r15, [rel err_snap_write]
+    cmp     rax, SNAP_HDR
+    jne     .fail
+    mov     rdi, r14
+    mov     r14, -1
+    call    sys_close
+    lea     r15, [rel err_snap_write]
+    test    rax, rax
+    jnz     .fail
+    lea     rsi, [rel str_saved]
+    call    snap_report
+    jmp     .ret
+.fail:
+    test    r14, r14
+    js      .no_fd
+    mov     rdi, r14
+    call    sys_close
+.no_fd:
+    mov     rsi, r15
+    call    out_error
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; snap_load(rdi = path): validates and restores a snapshot, prints "LOADED ..."
+; or "X ...". Errors found in the header leave the engine untouched; a payload
+; that fails afterwards (short read, checksum) drops the prefix cache (as R).
+snap_load:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, STAT_SIZE
+    mov     r12, rdi
+    mov     r14, -1
+    lea     r15, [rel err_snap_path]
+    cmp     byte [r12], 0
+    je      .fail
+    call    sys_clock_ns
+    mov     r13, rax
+    call    snap_prepare
+    mov     r15, rax
+    test    rax, rax
+    jnz     .fail
+    mov     rdi, r12
+    call    sys_openat_ro
+    lea     r15, [rel err_snap_open]
+    test    rax, rax
+    js      .fail
+    mov     r14, rax
+    mov     [rel s_sfd], rax
+    mov     qword [rel s_sdir], 1
+    mov     rdi, r14
+    mov     rsi, rsp
+    call    sys_fstat
+    lea     r15, [rel err_snap_open]
+    test    rax, rax
+    jnz     .fail
+    mov     rbx, [rsp + STAT_ST_SIZE]   ; file size
+    lea     r15, [rel err_snap_trunc]
+    cmp     rbx, SNAP_HDR
+    jb      .fail
+    lea     rdi, [rel s_fhdr]
+    mov     esi, SNAP_HDR
+    call    snap_read
+    mov     r15, rax
+    test    rax, rax
+    jnz     .fail
+    ; --- header checks (nothing has been modified yet)
+    lea     r15, [rel err_snap_magic]
+    cmp     dword [rel s_fhdr], SNAP_MAGIC
+    jne     .fail
+    cmp     dword [rel s_fhdr + 4], SNAP_VERSION
+    jne     .fail
+    cmp     dword [rel s_fhdr + 12], SNAP_HDR
+    jne     .fail
+    lea     r15, [rel err_snap_ctx]
+    mov     rdi, [rel s_fhdr + 56]      ; n
+    lea     rax, [rel g_ctx]
+    cmp     rdi, [rax + CTX_MAX_SEQ]
+    ja      .fail
+    call    snap_header                 ; expected header for this n
+    lea     r15, [rel err_snap_model]
+    lea     rsi, [rel s_fhdr]
+    lea     rdi, [rel s_hdr]
+    mov     ecx, 16                     ; dims, heads, vocab: bytes 16..43
+.dim_lp:
+    mov     eax, [rsi + rcx]
+    cmp     eax, [rdi + rcx]
+    jne     .fail
+    add     ecx, 4
+    cmp     ecx, 44
+    jb      .dim_lp
+    mov     rax, [rsi + 48]
+    cmp     rax, [rdi + 48]
+    jne     .fail
+    lea     r15, [rel err_snap_fmt]
+    mov     eax, [rsi + 8]
+    cmp     eax, [rdi + 8]
+    jne     .fail
+    lea     r15, [rel err_snap_magic]
+    cmp     dword [rsi + 44], 0         ; reserved fields must be zero
+    jne     .fail
+    mov     ecx, 80
+.res_lp:
+    cmp     qword [rsi + rcx], 0
+    jne     .fail
+    add     ecx, 8
+    cmp     ecx, SNAP_HDR
+    jb      .res_lp
+    lea     r15, [rel err_snap_trunc]
+    mov     rax, [rsi + 64]
+    cmp     rax, [rdi + 64]
+    jne     .fail
+    add     rax, SNAP_HDR
+    cmp     rax, rbx                    ; exact file size
+    jne     .fail
+    ; --- token ids into s_req, every id < vocab
+    call    hash_init
+    mov     rdi, [rel s_req]
+    mov     rsi, [rel s_fhdr + 56]
+    shl     rsi, 2
+    call    snap_read
+    mov     r15, rax
+    test    rax, rax
+    jnz     .fail
+    lea     rax, [rel g_ctx]
+    mov     rdx, [rax + CTX_VOCAB_SIZE]
+    mov     rsi, [rel s_req]
+    mov     rcx, [rel s_fhdr + 56]
+    lea     r15, [rel err_snap_ids]
+.id_lp:
+    test    rcx, rcx
+    jz      .ids_ok
+    dec     rcx
+    mov     eax, [rsi + rcx*4]
+    cmp     rax, rdx
+    jae     .fail
+    jmp     .id_lp
+.ids_ok:
+    mov     rdi, [rel s_req]
+    mov     rsi, [rel s_fhdr + 56]
+    shl     rsi, 2
+    call    hash_update
+    ; --- KV rows: from here on a failure drops the cache
+    mov     qword [rel s_cache_len], 0
+    xor     edi, edi                    ; (tokens already read)
+    call    snap_payload
+    mov     r15, rax
+    test    rax, rax
+    jnz     .fail
+    call    hash_final
+    lea     r15, [rel err_snap_sum]
+    cmp     rax, [rel s_fhdr + 72]
+    jne     .fail
+    mov     rdi, [rel s_cache]
+    mov     rsi, [rel s_req]
+    mov     rcx, [rel s_fhdr + 56]
+    rep     movsd
+    mov     rax, [rel s_fhdr + 56]
+    mov     [rel s_cache_len], rax
+    mov     rdi, r14
+    call    sys_close
+    lea     rsi, [rel str_loaded]
+    call    snap_report
+    jmp     .ret
+.fail:
+    test    r14, r14
+    js      .no_fd
+    mov     rdi, r14
+    call    sys_close
+.no_fd:
+    mov     rsi, r15
+    call    out_error
+.ret:
+    add     rsp, STAT_SIZE
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; snap_report(rsi = "SAVED " / "LOADED ", r13 = t0): "<word> <n> <file bytes> <us>"
+snap_report:
+    lea     rdi, [rel s_out]
+    call    put_str
+    mov     rsi, [rel s_hdr + 56]
+    call    put_u64
+    mov     byte [rdi], ' '
+    inc     rdi
+    mov     rsi, [rel s_hdr + 64]
+    add     rsi, SNAP_HDR
+    call    put_u64
+    mov     byte [rdi], ' '
+    inc     rdi
+    push    rdi
+    call    sys_clock_ns
+    pop     rdi
+    sub     rax, r13
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    mov     rsi, rax
+    call    put_u64
+    jmp     out_line
+
+; ----------------------------------------------------------------------------
+; rax = snap_prepare(): describe the engine's KV cache (s_desc, s_rowb,
+; s_rstride, s_hstride, s_dev, s_stage). 0 or an error message.
+; ----------------------------------------------------------------------------
+snap_prepare:
+    push    rbx
+    lea     rbx, [rel g_ctx]
+%ifdef GPU
+    lea     rdi, [rel s_desc]
+    call    gpu_kv_desc
+    test    eax, eax
+    jnz     .cuda
+    mov     rcx, [rel s_desc + 24]      ; format: element = 4 >> format bytes
+    mov     eax, 4
+    shr     eax, cl
+    imul    rax, [rbx + CTX_HEAD_DIM]
+    mov     [rel s_rowb], rax
+    mov     [rel s_rstride], rax
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    mov     [rel s_hstride], rax
+    mov     rax, [rel s_desc + 56]
+    mov     [rel s_stage], rax
+    mov     rax, [rel s_desc + 64]
+    mov     [rel s_ssize], rax
+    mov     qword [rel s_spos], 0
+    mov     qword [rel s_dev], 1
+%else
+    mov     rax, [rbx + CTX_BUF_K_CACHE]
+    mov     [rel s_desc], rax
+    mov     rax, [rbx + CTX_BUF_V_CACHE]
+    mov     [rel s_desc + 8], rax
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    imul    rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    mov     [rel s_desc + 16], rax
+    xor     eax, eax
+    mov     [rel s_desc + 24], rax      ; f32
+    mov     [rel s_desc + 48], rax
+    mov     [rel s_dev], rax
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 2
+    mov     [rel s_rowb], rax
+%if FAST_Q8
+    mov     [rel s_rstride], rax        ; cache[l][kv_h][pos][head_dim]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    mov     [rel s_hstride], rax
+%else
+    mov     [rel s_hstride], rax        ; cache[l][pos][kv_h][head_dim]
+    mov     rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    mov     [rel s_rstride], rax
+    cmp     qword [rel s_stage], 0      ; rows are gathered into a staging buffer
+    jne     .ok
+    mov     rdi, [rbx + CTX_MAX_SEQ]
+    imul    rdi, [rbx + CTX_HEAD_DIM]
+    shl     rdi, 2
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .nomem
+    mov     [rel s_stage], rax
+%endif
+%endif
+.ok:
+    xor     eax, eax
+    pop     rbx
+    ret
+%ifdef GPU
+.cuda:
+    lea     rax, [rel err_snap_cuda]
+    pop     rbx
+    ret
+%elif FAST_Q8 == 0
+.nomem:
+    lea     rax, [rel err_snap_mem]
+    pop     rbx
+    ret
+%endif
+
+; snap_header(rdi = n): s_hdr := the header this engine writes for n positions
+; (checksum 0)
+snap_header:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     r12, rdi
+    lea     rbx, [rel g_ctx]
+    lea     rdi, [rel s_hdr]
+    mov     ecx, SNAP_HDR / 8
+    xor     eax, eax
+    rep     stosq
+    mov     dword [rel s_hdr], SNAP_MAGIC
+    mov     dword [rel s_hdr + 4], SNAP_VERSION
+    mov     rax, [rel s_desc + 24]
+    mov     [rel s_hdr + 8], eax
+    mov     dword [rel s_hdr + 12], SNAP_HDR
+    mov     rax, [rbx + CTX_DIM]
+    mov     [rel s_hdr + 16], eax
+    mov     rax, [rbx + CTX_HIDDEN_DIM]
+    mov     [rel s_hdr + 20], eax
+    mov     rax, [rbx + CTX_N_LAYERS]
+    mov     [rel s_hdr + 24], eax
+    mov     rax, [rbx + CTX_N_HEADS]
+    mov     [rel s_hdr + 28], eax
+    mov     rax, [rbx + CTX_N_KV_HEADS]
+    mov     [rel s_hdr + 32], eax
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    mov     [rel s_hdr + 36], eax
+    mov     rax, [rbx + CTX_VOCAB_SIZE]
+    mov     [rel s_hdr + 40], eax
+    call    model_hash
+    mov     [rel s_hdr + 48], rax
+    mov     [rel s_hdr + 56], r12
+    ; payload = n * (4 + 2 * layers * kv_heads * (row bytes [+ 4 int8 scale]))
+    mov     rax, [rel s_rowb]
+    cmp     qword [rel s_desc + 24], 2
+    jne     .no_sc
+    add     rax, 4
+.no_sc:
+    imul    rax, [rbx + CTX_N_LAYERS]
+    imul    rax, [rbx + CTX_N_KV_HEADS]
+    add     rax, rax
+    add     rax, 4
+    imul    rax, r12
+    mov     [rel s_hdr + 64], rax
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; rax = model_hash(): FNV-1a 64 over the .asmbin header and the first
+; SNAP_MHASH_MAX bytes of the layer weights (computed once)
+model_hash:
+    mov     rax, [rel s_mhash]
+    test    rax, rax
+    jnz     .ret
+    lea     rcx, [rel g_ctx]
+    mov     rsi, [rcx + CTX_MMAP_BASE]
+    mov     rax, 0xCBF29CE484222325
+    mov     r8, 0x100000001B3
+    mov     edx, HEADER_BYTES
+    call    .fnv
+    mov     rdx, [rsi + HDR_OFF_LAYERS]
+    mov     r9, [rcx + CTX_MMAP_SIZE]
+    sub     r9, rdx                     ; bytes from the layers to the end (validated)
+    add     rsi, rdx
+    mov     edx, SNAP_MHASH_MAX
+    cmp     r9, rdx
+    cmovb   rdx, r9
+    call    .fnv
+    or      rax, 1                      ; never 0 (= not computed)
+    mov     [rel s_mhash], rax
+.ret:
+    ret
+.fnv:                                   ; rax = hash, rsi = bytes, rdx = count; rsi kept
+    xor     r10d, r10d
+.fnv_lp:
+    cmp     r10, rdx
+    jae     .fnv_done
+    movzx   r11d, byte [rsi + r10]
+    xor     rax, r11
+    imul    rax, r8
+    inc     r10
+    jmp     .fnv_lp
+.fnv_done:
+    ret
+
+; ----------------------------------------------------------------------------
+; rax = snap_payload(rdi = token ids or 0): transfer the payload in the
+; direction s_sdir (0 save, 1 load) through s_sfd, hashing every byte.
+; n = s_hdr + 56. 0 or an error message.
+; ----------------------------------------------------------------------------
+snap_payload:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    lea     rbp, [rel g_ctx]
+    test    rdi, rdi
+    jz      .kv
+    mov     rsi, [rel s_hdr + 56]
+    mov     edx, 4
+    mov     ecx, 4
+    xor     r8d, r8d
+    call    xfer_seg
+    test    rax, rax
+    jnz     .ret
+.kv:
+    ; rows: t in {K, V}, layer l, head h
+    xor     r12d, r12d                  ; t
+.t_lp:
+    lea     rax, [rel s_desc]
+    mov     r15, [rax + r12*8]          ; K / V base
+    xor     r13d, r13d                  ; l
+.l_lp:
+    cmp     r13, [rbp + CTX_N_LAYERS]
+    jae     .t_next
+    mov     rbx, r13
+    imul    rbx, [rel s_desc + 16]
+    add     rbx, r15                    ; layer base
+    xor     r14d, r14d                  ; h
+.h_lp:
+    cmp     r14, [rbp + CTX_N_KV_HEADS]
+    jae     .l_next
+    mov     rdi, r14
+    imul    rdi, [rel s_hstride]
+    add     rdi, rbx
+    mov     rsi, [rel s_hdr + 56]
+    mov     rdx, [rel s_rowb]
+    mov     rcx, [rel s_rstride]
+    mov     r8, [rel s_dev]
+    call    xfer_seg
+    test    rax, rax
+    jnz     .ret
+    inc     r14
+    jmp     .h_lp
+.l_next:
+    inc     r13
+    jmp     .l_lp
+.t_next:
+    inc     r12
+    cmp     r12, 2
+    jb      .t_lp
+    ; int8: row scales, [layer][kv_h][max_seq] f32
+    cmp     qword [rel s_desc + 24], 2
+    jne     .done
+    xor     r12d, r12d
+.st_lp:
+    lea     rax, [rel s_desc + 32]
+    mov     r15, [rax + r12*8]
+    xor     r13d, r13d
+.sl_lp:
+    cmp     r13, [rbp + CTX_N_LAYERS]
+    jae     .st_next
+    mov     rbx, r13
+    imul    rbx, [rel s_desc + 48]
+    add     rbx, r15
+    xor     r14d, r14d
+.sh_lp:
+    cmp     r14, [rbp + CTX_N_KV_HEADS]
+    jae     .sl_next
+    mov     rdi, r14
+    imul    rdi, [rbp + CTX_MAX_SEQ]
+    lea     rdi, [rbx + rdi*4]
+    mov     rsi, [rel s_hdr + 56]
+    mov     edx, 4
+    mov     ecx, 4
+    mov     r8, [rel s_dev]
+    call    xfer_seg
+    test    rax, rax
+    jnz     .ret
+    inc     r14
+    jmp     .sh_lp
+.sl_next:
+    inc     r13
+    jmp     .sl_lp
+.st_next:
+    inc     r12
+    cmp     r12, 2
+    jb      .st_lp
+.done:
+%ifdef GPU
+    call    gpu_kv_sync                 ; (async uploads of LOAD)
+    test    eax, eax
+    jz      .ret
+    lea     rax, [rel err_snap_cuda]
+    jmp     .ret
+%endif
+    xor     eax, eax
+.ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; rax = xfer_seg(rdi = address, rsi = rows, rdx = row bytes, rcx = row stride,
+; r8 = 1 if device memory): one segment of rows * row bytes in the file, hashed.
+; Device or strided rows go through s_stage. 0 or an error message.
+xfer_seg:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi                    ; address
+    mov     r13, rdx                    ; row bytes
+    mov     r14, rcx                    ; row stride
+    mov     r15, rsi                    ; rows
+    imul    rsi, rdx
+    mov     rbx, rsi                    ; bytes
+    xor     eax, eax
+    test    rbx, rbx
+    jz      .ret
+    mov     [rel s_xdev], r8
+    mov     rax, r12                    ; buffer: direct when host + contiguous
+    test    r8, r8
+    jnz     .staged
+    cmp     r13, r14
+    je      .buf
+.staged:
+    mov     rax, [rel s_stage]
+.buf:
+    mov     [rel s_xbuf], rax
+    cmp     qword [rel s_sdir], 0
+    jne     .load
+    ; --- save: (device -> stage | gather) -> hash -> write
+    cmp     qword [rel s_xdev], 0
+    je      .s_host
+%ifdef GPU
+    mov     rdi, [rel s_xbuf]
+    mov     rsi, r12
+    mov     rdx, rbx
+    xor     ecx, ecx
+    call    gpu_kv_copy
+    test    eax, eax
+    jnz     .cuda
+%endif
+    jmp     .s_hash
+.s_host:
+    cmp     r13, r14
+    je      .s_hash
+    mov     rdi, [rel s_xbuf]           ; gather strided rows
+    mov     rsi, r12
+    call    .rows_gather
+.s_hash:
+    mov     rdi, [rel s_xbuf]
+    mov     rsi, rbx
+    call    hash_update
+    mov     rdi, [rel s_sfd]
+    mov     rsi, [rel s_xbuf]
+    mov     rdx, rbx
+    call    sys_write_all
+    test    rax, rax
+    jnz     .werr
+    jmp     .ret
+.load:
+%ifdef GPU
+    ; device: the staging buffer is a ring of async uploads, so reading the next
+    ; segment overlaps the copy of the previous ones; full ring -> wait for all
+    cmp     qword [rel s_xdev], 0
+    je      .l_read
+    mov     rax, [rel s_spos]
+    add     rax, rbx
+    cmp     rax, [rel s_ssize]
+    jbe     .l_room
+    call    gpu_kv_sync
+    test    eax, eax
+    jnz     .cuda
+    mov     qword [rel s_spos], 0
+.l_room:
+    mov     rax, [rel s_stage]
+    add     rax, [rel s_spos]
+    mov     [rel s_xbuf], rax
+    add     [rel s_spos], rbx
+.l_read:
+%endif
+    mov     rdi, [rel s_xbuf]
+    mov     rsi, rbx
+    call    snap_read
+    test    rax, rax
+    jnz     .ret
+    mov     rdi, [rel s_xbuf]
+    mov     rsi, rbx
+    call    hash_update
+    cmp     qword [rel s_xdev], 0
+    je      .l_host
+%ifdef GPU
+    mov     rdi, r12
+    mov     rsi, [rel s_xbuf]
+    mov     rdx, rbx
+    mov     ecx, 3                      ; host -> device, async
+    call    gpu_kv_copy
+    test    eax, eax
+    jnz     .cuda
+%endif
+    xor     eax, eax
+    jmp     .ret
+.l_host:
+    xor     eax, eax
+    cmp     r13, r14
+    je      .ret
+    mov     rdi, r12                    ; scatter into strided rows
+    mov     rsi, [rel s_xbuf]
+    call    .rows_scatter
+    xor     eax, eax
+    jmp     .ret
+.werr:
+    lea     rax, [rel err_snap_write]
+    jmp     .ret
+%ifdef GPU
+.cuda:
+    lea     rax, [rel err_snap_cuda]
+%endif
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.rows_gather:                           ; rdi = dense dst, rsi = strided src
+    mov     r9, r15
+.g_lp:
+    mov     r10, rsi
+    mov     rcx, r13
+    rep     movsb
+    lea     rsi, [r10 + r14]
+    dec     r9
+    jnz     .g_lp
+    ret
+.rows_scatter:                          ; rdi = strided dst, rsi = dense src
+    mov     r9, r15
+.c_lp:
+    mov     r10, rdi
+    mov     rcx, r13
+    rep     movsb
+    lea     rdi, [r10 + r14]
+    dec     r9
+    jnz     .c_lp
+    ret
+
+; rax = snap_read(rdi = buffer, rsi = bytes): read exactly that many bytes from
+; s_sfd. 0 or err_snap_trunc.
+snap_read:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rdi
+    mov     r12, rsi
+.lp:
+    xor     eax, eax
+    test    r12, r12
+    jz      .ret
+    mov     rdi, [rel s_sfd]
+    mov     rsi, rbx
+    mov     rdx, r12
+    mov     eax, 0x40000000             ; <= 1 GB per read
+    cmp     rdx, rax
+    cmova   rdx, rax
+    mov     eax, SYS_read
+    syscall
+    cmp     rax, -4                     ; EINTR
+    je      .lp
+    test    rax, rax
+    jle     .short
+    add     rbx, rax
+    sub     r12, rax
+    jmp     .lp
+.short:
+    lea     rax, [rel err_snap_trunc]
+.ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Payload checksum: 4 lanes of h = rol(h + w, 31) * P over 8-byte words
+; (the tail of a call goes to lane 0), folded by hash_final. Save and load
+; split the stream identically (one call per segment).
+; ----------------------------------------------------------------------------
+hash_init:
+    mov     rax, 0x243F6A8885A308D3
+    mov     [rel s_hl], rax
+    mov     rax, 0x13198A2E03707344
+    mov     [rel s_hl + 8], rax
+    mov     rax, 0xA4093822299F31D0
+    mov     [rel s_hl + 16], rax
+    mov     rax, 0x082EFA98EC4E6C89
+    mov     [rel s_hl + 24], rax
+    ret
+
+hash_update:                            ; rdi = buffer, rsi = bytes (multiple of 4)
+    mov     r8, [rel s_hl]
+    mov     r9, [rel s_hl + 8]
+    mov     r10, [rel s_hl + 16]
+    mov     r11, [rel s_hl + 24]
+    mov     rdx, HASH_P
+.blk:
+    cmp     rsi, 32
+    jb      .words
+    add     r8, [rdi]
+    add     r9, [rdi + 8]
+    add     r10, [rdi + 16]
+    add     r11, [rdi + 24]
+    rol     r8, 31
+    rol     r9, 31
+    rol     r10, 31
+    rol     r11, 31
+    imul    r8, rdx
+    imul    r9, rdx
+    imul    r10, rdx
+    imul    r11, rdx
+    add     rdi, 32
+    sub     rsi, 32
+    jmp     .blk
+.words:
+    cmp     rsi, 8
+    jb      .dword
+    add     r8, [rdi]
+    rol     r8, 31
+    imul    r8, rdx
+    add     rdi, 8
+    sub     rsi, 8
+    jmp     .words
+.dword:
+    cmp     rsi, 4
+    jb      .st
+    mov     eax, [rdi]
+    add     r8, rax
+    rol     r8, 31
+    imul    r8, rdx
+.st:
+    mov     [rel s_hl], r8
+    mov     [rel s_hl + 8], r9
+    mov     [rel s_hl + 16], r10
+    mov     [rel s_hl + 24], r11
+    ret
+
+hash_final:                             ; rax = checksum
+    mov     rdx, HASH_P
+    mov     rax, [rel s_hl]
+    rol     rax, 17
+    add     rax, [rel s_hl + 8]
+    imul    rax, rdx
+    rol     rax, 17
+    add     rax, [rel s_hl + 16]
+    imul    rax, rdx
+    rol     rax, 17
+    add     rax, [rel s_hl + 24]
+    imul    rax, rdx
+    mov     rcx, rax
+    shr     rcx, 29
+    xor     rax, rcx
+    ret
+
+; ----------------------------------------------------------------------------
 ; Buffered stdin line reader into s_line (NUL-terminated, '\r' dropped).
 ; rax = length, or -1 on EOF with nothing read. Over-long lines are cut.
 ; ----------------------------------------------------------------------------
@@ -1014,6 +1875,21 @@ err_stop:   db "bad stop string (hex, 1..64 bytes)", 0
 err_ids:    db "bad prompt token list (or id >= vocab)", 0
 err_count:  db "prompt token count does not match the header (or is 0)", 0
 err_long:   db "prompt does not fit the context", 0
+str_saved:  db "SAVED ", 0
+str_loaded: db "LOADED ", 0
+err_snap_path:   db "SAVE / LOAD need a file path", 0
+err_snap_create: db "cannot create the snapshot file", 0
+err_snap_write:  db "writing the snapshot failed", 0
+err_snap_open:   db "cannot open the snapshot file", 0
+err_snap_trunc:  db "snapshot truncated or wrong size", 0
+err_snap_magic:  db "not a KV snapshot (bad magic, version or header)", 0
+err_snap_model:  db "snapshot was made with a different model", 0
+err_snap_fmt:    db "snapshot KV format (f32 / f16 / int8) differs from this engine's", 0
+err_snap_ctx:    db "snapshot does not fit the context (-c)", 0
+err_snap_ids:    db "snapshot has a token id >= vocab", 0
+err_snap_sum:    db "snapshot checksum mismatch (prefix cache dropped)", 0
+err_snap_cuda:   db "CUDA error during the snapshot copy", 0
+err_snap_mem:    db "out of memory for the snapshot staging buffer", 0
 
 section .bss
 alignb 8
@@ -1044,3 +1920,20 @@ s_stops:     resb MAX_STOPS * STOP_MAX
 s_win:       resb WIN_MAX
 s_out:       resb 4096                ; longest line: C with 64 candidates (~1.4 KB)
 rd_buf:      resb RD_BUF
+alignb 8
+s_desc:      resq 9                   ; KV: K, V, layer bytes, format, K/V scales, scale layer bytes, stage + size
+s_ssize:     resq 1
+s_spos:      resq 1
+s_rowb:      resq 1
+s_rstride:   resq 1
+s_hstride:   resq 1
+s_dev:       resq 1
+s_stage:     resq 1
+s_sfd:       resq 1
+s_sdir:      resq 1
+s_xdev:      resq 1
+s_xbuf:      resq 1
+s_mhash:     resq 1
+s_hl:        resq 4
+s_hdr:       resb SNAP_HDR
+s_fhdr:      resb SNAP_HDR
