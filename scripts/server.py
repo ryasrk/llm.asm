@@ -742,7 +742,9 @@ class App:
             return {"r": r, "finish": "tool_calls" if calls else r["finish"], "calls": calls,
                     "reasoning": reasoning, "content": content}
 
-        state = {"buf": "", "sent": 0, "in_think": thinking, "held": bool(job["prefix"])}
+        # r_sent: characters of the reasoning (with "<think>" removed) already emitted; the reasoning is
+        # cleaned as a whole so a "<think>" split over two tokens never leaks
+        state = {"buf": "", "sent": 0, "r_sent": 0, "in_think": thinking, "held": bool(job["prefix"])}
 
         def cb(delta):
             state["buf"] += delta
@@ -751,14 +753,14 @@ class App:
                 rest = buf[state["sent"]:]
                 if state["in_think"]:
                     k = rest.find("</think>")
+                    clean = (rest if k < 0 else rest[:k]).replace("<think>", "")
+                    if k < 0:  # hold back what could be the start of "</think>" (or of "<think>")
+                        clean = clean[:max(len(clean) - len("</think>") + 1, 0)]
+                    if len(clean) > state["r_sent"]:
+                        emit("reasoning", clean[state["r_sent"]:])
+                        state["r_sent"] = len(clean)
                     if k < 0:
-                        safe = len(rest) - len("</think>") + 1
-                        if safe > 0:
-                            emit("reasoning", rest[:safe].replace("<think>", ""))
-                            state["sent"] += safe
                         return
-                    if k:
-                        emit("reasoning", rest[:k].replace("<think>", ""))
                     state["sent"] += k + len("</think>")
                     state["in_think"] = False
                     continue
@@ -781,6 +783,11 @@ class App:
 
         r = self.run(ids, p, cb)
         tail = state["buf"][state["sent"]:]
+        if state["in_think"]:  # still reasoning at the end: flush the held-back characters
+            clean = tail.replace("<think>", "")
+            if len(clean) > state["r_sent"]:
+                emit("reasoning", clean[state["r_sent"]:])
+            tail = ""
         finish, calls = r["finish"], []
         if state["held"] or tools:
             text = job["prefix"] + tail + (job["suffix"] if r["finish"] == "stop" else "")

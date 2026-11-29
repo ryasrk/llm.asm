@@ -377,6 +377,40 @@ class ResponsesTest(unittest.TestCase):
         self.assertEqual(r["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "get_weather")
 
 
+class StreamCoreTest(unittest.TestCase):
+    """The streaming chat core with scripted text deltas (no engine)."""
+
+    def stream(self, deltas, thinking=True, tools=()):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import server
+        app = server.App.__new__(server.App)
+
+        def run(ids, p, cb):
+            for d in deltas:
+                cb(d)
+            return {"text": "".join(deltas), "finish": "stop", "n_gen": len(deltas), "n_cached": 0, "logprobs": None}
+        app.run = run
+        out = []
+        job = {"ids": [], "p": {}, "tools": list(tools), "thinking": thinking, "prefix": "", "suffix": ""}
+        g = app.chat_generate(job, lambda kind, s: out.append((kind, s)))
+        join = lambda k: "".join(s for kk, s in out if kk == k)  # noqa: E731
+        return join("reasoning"), join("content"), g
+
+    def test_split_think_tags(self):
+        r, c, _ = self.stream(["<", "think>\n", "plan", " it", "</th", "ink>\n\n", "Hello", "."])
+        self.assertEqual((r, c), ("\nplan it", "\n\nHello."))
+
+    def test_reasoning_cut_off(self):
+        r, c, _ = self.stream(["<think>", "still thinking ab", "out it"])
+        self.assertEqual((r, c), ("still thinking about it", ""))
+
+    def test_tool_call_after_reasoning(self):
+        r, c, g = self.stream(["<think>x</think>", "ok ", "<tool", '_call>\n{"name": "f", "arguments": {}}\n</tool_call>'],
+                              tools=[{"type": "function", "function": {"name": "f"}}])
+        self.assertEqual((r, c), ("x", "ok "))
+        self.assertEqual(g["calls"][0]["function"]["name"], "f")
+
+
 if __name__ == "__main__":
     for path in (BIN, MODEL, TOKENIZER):
         if not os.path.exists(path):

@@ -122,6 +122,19 @@ curl -s localhost:8080/v1/responses -H 'Content-Type: application/json' -d '{
   `truncation: "auto"` (a prompt over the context is a 400), and streaming a stored response.
 - Tests (CPU build + SmolLM2-135M, no GPU): `python3 scripts/test_server_responses.py`.
 
+Codex CLI (`~/.codex/config.toml`, or a separate `CODEX_HOME`); its prompt is about 6.5K tokens, so
+use `--ctx 8192` or more:
+
+```toml
+model = "tb17"                      # any name; the server serves its one model
+model_provider = "llmasm"
+
+[model_providers.llmasm]
+name = "llm.asm"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+```
+
 The engine protocol (`--serve`) is documented at the top of `01-qwen3-inference/serve.asm`.
 
 ## Performance
