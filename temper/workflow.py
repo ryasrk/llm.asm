@@ -534,6 +534,8 @@ def _roadmap_line(p, v, regress_line, todo):
     ident = next((g for g in v.get("gates", []) if g["gate"].startswith(("identical", "kl")) and
                   g["gate"] not in ("kl24",)), None)
     tags = ", ".join(e["subject"].split("temper: ", 1)[-1].split(" (")[0] for e in todo)
+    if str(v.get("decision", "")).startswith("win ("):  # a single-measurement regression did not replicate
+        ratios += "; " + v["decision"][4:].strip("()")
     return (f"- {date.today()} — R10: promoted Temper run {p['run']} ({tags}) onto `{p['onto_rev'][:7]}`: re-judged "
             f"there, class {v.get('class')}, {ratios}, {ident['gate'] if ident else 'full gate'} passed; test_ptx ALL "
             f"PASS, regress {regress_line}; branch `{p['promote_branch']}` (cherry-picked "
@@ -677,8 +679,7 @@ def promote(run_id, onto="temper-dev", yes=False, settings=None, allow_preexisti
         sh(["git", "branch", p["promote_branch"], head], cwd=config.ROOT)
         ev.update(status="promoted", branch=p["promote_branch"], head=head, roadmap_line=line,
                   finished=time.strftime("%Y-%m-%d %H:%M:%S"),
-                  merge_command=f"git -C {config.ROOT} checkout {p['onto']} && git -C {config.ROOT} merge --ff-only "
-                                f"{p['promote_branch']}")
+                  merge_command=_merge_command(p["onto"], p["promote_branch"]))
         wjson(d / "promotion.json", ev)
         log(f"promoted: branch {p['promote_branch']} at {head[:10]}")
         print("\nAll checks passed. Nothing was merged or pushed. To merge after review:\n  " + ev["merge_command"])
@@ -689,6 +690,18 @@ def promote(run_id, onto="temper-dev", yes=False, settings=None, allow_preexisti
         if judge is not None:
             judge.close()
         tree.remove(ws)
+
+
+def _merge_command(onto, branch):
+    """The command for the human: in the checkout that has `onto` checked out, if any."""
+    wt = None
+    for block in _git("worktree", "list", "--porcelain").stdout.split("\n\n"):
+        lines = block.splitlines()
+        if f"branch refs/heads/{onto}" in lines:
+            wt = next((ln[9:] for ln in lines if ln.startswith("worktree ")), None)
+    if wt:
+        return f"git -C {wt} merge --ff-only {branch}"
+    return f"git checkout {onto} && git merge --ff-only {branch}"
 
 
 def _replicate_regressions(judge, v, s, log):
