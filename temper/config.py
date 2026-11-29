@@ -39,6 +39,11 @@ class Settings:
     kl_abs: float = 2e-5          # ... plus this (the per-build noise floor)
     tie_gap: float = 0.1          # a new top-1 flip is tolerated only if the ref's top-2 gap is below this
     golden_n: int = 32            # greedy tokens compared for bit-exact candidates
+    # optional memory-safety gate: compute-sanitizer memcheck + racecheck on the hidden tests of the
+    # changed kernels (catches out-of-bounds accesses and shared-memory races that value tests can
+    # pass by luck). Off by default; enable with TEMPER_SANITIZER=1 once the tool runs on this machine.
+    sanitizer: bool = bool(os.environ.get("TEMPER_SANITIZER"))
+    sanitizer_bin: str = str(HOME / "LLM/tools/sanitizer/nvidia/cuda_sanitizer_api/bin/compute-sanitizer")
     # parallel proposers and search (search.py)
     max_parallel: int = 3         # proposers running at the same time
     min_reserve_usd: float = 0.25  # with --max-cost: do not start a proposer with less budget than this

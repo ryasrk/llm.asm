@@ -218,6 +218,21 @@ class Judge:
         v["class"] = cls
         if not v.gate("hidden", hok, kernels=hid, unspecced=unspecced):
             return
+        # memory safety (optional) ---------------------------------------------------------------
+        if s.sanitizer and Path(s.sanitizer_bin).exists():
+            reports = {}
+            for k in [k for k in changed if k in SPECS]:
+                for tool in ("memcheck", "racecheck"):
+                    r = sh([s.sanitizer_bin, "--tool", tool, "--print-limit", "5", config.PY,
+                            config.ROOT / "temper/probe.py", "hidden", "--scripts", self.scripts,
+                            "--base", self.kernels_ptx, self.base["inc_path"], "--cand", self.kernels_ptx, inc_path,
+                            "--kernel", k, "--seed", self.seed % 2**31, "--cases", 1],
+                           check=False, timeout=3600, gpu=True)
+                    out = r.stdout + r.stderr
+                    clean = "ERROR SUMMARY: 0 errors" in out
+                    reports[f"{k}/{tool}"] = "clean" if clean else out[-800:]
+            if not v.gate("sanitizer", all(x == "clean" for x in reports.values()), reports=reports):
+                return
         # engine binary -----------------------------------------------------------------------
         cbin = build(self.tree, inc, cdir / "asm-llm-gpu")
         g = e2e.greedy(cbin, s.golden_n)
