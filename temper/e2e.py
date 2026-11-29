@@ -19,11 +19,20 @@ def run(binary, args, timeout=600, lock=True):
         from .util import gpu_lock
         with gpu_lock(shared=True):
             return run(binary, args, timeout, lock=False)
-    r = subprocess.run([str(binary), "-m", str(config.MODEL), *map(str, args)], capture_output=True, text=True,
-                       timeout=timeout)
-    if r.returncode != 0:
-        raise RuntimeError(f"{binary} exit {r.returncode}: {r.stderr[-800:]}")
-    return r.stderr
+    for attempt in range(4):
+        r = subprocess.run([str(binary), "-m", str(config.MODEL), *map(str, args)], capture_output=True, text=True,
+                           timeout=timeout)
+        if r.returncode == 0:
+            return r.stderr
+        if not TRANSIENT.search(r.stderr) or attempt == 3:
+            raise RuntimeError(f"{binary} exit {r.returncode}: {r.stderr[-800:]}")
+        import time
+        time.sleep(5 * (attempt + 1))  # shared GPU: another process may have faulted or held memory
+
+
+# CUDA errors caused by the shared device rather than by the binary: 999 unknown, 2 out of memory,
+# 46 device busy/unavailable, 201 invalid context after another process reset the device
+TRANSIENT = re.compile(r"CUDA error (999|2|46|201)\b")
 
 
 class Corpus:
