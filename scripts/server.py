@@ -5,8 +5,11 @@ OpenAI-compatible HTTP server for llm.asm (Qwen3 models).
   python3 scripts/server.py --model models/tb17-q8_0-yarn.asmbin (or a ternary .gguf, converted once) \
       --tokenizer models/tb17-q2/tokenizer.json [--engines 2] [--port 8080] [--api-key KEY]
 
-Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions.
-Supported request fields: messages (system / user / assistant with tool_calls / tool), tools,
+Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
+POST /v1/responses, GET / DELETE /v1/responses/{id} (OpenAI Responses API, translated to the chat
+path: input items, instructions, flat function tools, function_call / function_call_output,
+previous_response_id with in-memory storage, text.format JSON mode, reasoning items, typed SSE events).
+Supported chat request fields: messages (system / user / assistant with tool_calls / tool), tools,
 tool_choice ("none" | "auto" | "required" | a named function), max_tokens /
 max_completion_tokens, temperature, top_p, seed, stop, stream (SSE), logprobs, top_logprobs,
 repetition_penalty (HF semantics; defaults: temperature 0.7, top_p 0.8),
@@ -21,6 +24,7 @@ error) is restarted; the request it was serving fails with HTTP 500.
 Only the Python standard library and `tokenizers` (HF) are needed.
 """
 import argparse, json, os, re, subprocess, sys, threading, time, uuid
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -391,6 +395,127 @@ def parse_tool_calls(text):
 
 
 # ------------------------------------------------------------------------------------------
+# OpenAI Responses API -> chat-completions translation
+# ------------------------------------------------------------------------------------------
+class ApiError(Exception):
+    """An error with its own HTTP status / OpenAI error code (ValueError is a plain 400)."""
+
+    def __init__(self, status, message, param=None, code=None, typ="invalid_request_error"):
+        super().__init__(message)
+        self.status, self.param, self.code, self.typ = status, param, code, typ
+
+
+def item_text(c, what):
+    """Text of a Responses content value: a string or a list of text parts."""
+    if c is None:
+        return ""
+    if isinstance(c, str):
+        return c
+    if not isinstance(c, list):
+        raise ValueError(f"{what}: content must be a string or a list of content parts")
+    out = []
+    for part in c:
+        t = part.get("type") if isinstance(part, dict) else None
+        if t in ("input_text", "output_text", "text", "summary_text", "reasoning_text"):
+            out.append(part.get("text", ""))
+        elif t == "refusal":
+            out.append(part.get("refusal", ""))
+        else:
+            raise ValueError(f"{what}: content part type {t!r} is not supported (text only)")
+    return "".join(out)
+
+
+def responses_input_to_messages(inp):
+    """Responses `input` (a string or a list of items) -> chat-completions messages."""
+    if inp is None:
+        return []
+    if isinstance(inp, str):
+        return [{"role": "user", "content": inp}]
+    if not isinstance(inp, list):
+        raise ApiError(400, "input must be a string or a list of items", "input")
+    msgs = []
+    for k, it in enumerate(inp):
+        if not isinstance(it, dict):
+            raise ApiError(400, f"input[{k}] must be an object", f"input[{k}]")
+        t = it.get("type") or ("message" if "role" in it else None)
+        if t == "message":
+            role = it.get("role")
+            if role not in ("user", "assistant", "system", "developer"):
+                raise ApiError(400, f"input[{k}]: unsupported role {role!r}", f"input[{k}].role")
+            msgs.append({"role": role, "content": item_text(it.get("content"), f"input[{k}]")})
+        elif t in ("function_call", "custom_tool_call"):
+            args = it.get("arguments") if t == "function_call" else it.get("input")
+            if not isinstance(args, str):
+                args = json.dumps(args if args is not None else {}, ensure_ascii=False)
+            call = {"id": it.get("call_id") or it.get("id") or "call_" + uuid.uuid4().hex[:24], "type": "function",
+                    "function": {"name": it.get("name", ""), "arguments": args}}
+            if msgs and msgs[-1]["role"] == "assistant":  # calls attach to the assistant turn before them
+                msgs[-1].setdefault("tool_calls", []).append(call)
+            else:
+                msgs.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        elif t in ("function_call_output", "custom_tool_call_output"):
+            out = it.get("output")
+            out = out if isinstance(out, str) else (item_text(out, f"input[{k}]") if isinstance(out, list)
+                                                    else json.dumps(out, ensure_ascii=False))
+            msgs.append({"role": "tool", "tool_call_id": it.get("call_id"), "content": out})
+        elif t == "reasoning":
+            continue  # earlier turns keep only their answer (as the Qwen3 template does)
+        else:
+            raise ApiError(400, f"input[{k}]: item type {t!r} is not supported", f"input[{k}].type")
+    return msgs
+
+
+def responses_to_chat(p, history):
+    """Responses request + stored conversation of previous_response_id -> (chat request, conversation).
+    The conversation (stored for later continuations) excludes `instructions`, which do not carry over."""
+    conv = history + responses_input_to_messages(p.get("input"))
+    sys_parts = [p["instructions"]] if p.get("instructions") else []
+    rest = []
+    for m in conv:  # the templates take one leading system prompt: instructions + system/developer items
+        if m["role"] in ("system", "developer"):
+            sys_parts.append(m["content"])
+        else:
+            rest.append(m)
+    if not rest:
+        raise ApiError(400, "input must contain at least one message", "input")
+    msgs = ([{"role": "system", "content": "\n\n".join(sys_parts)}] if sys_parts else []) + rest
+    tools = []
+    for t in p.get("tools") or []:
+        if t.get("type") != "function":
+            continue  # built-in / custom tools (web_search, local_shell, ...) are not offered
+        fn = t.get("function") or {k: t[k] for k in ("name", "description", "parameters") if k in t}
+        tools.append({"type": "function", "function": fn})
+    choice = p.get("tool_choice", "auto")
+    if isinstance(choice, dict):
+        if choice.get("type") == "function":
+            choice = {"type": "function", "function": {"name": choice.get("name") or
+                                                       (choice.get("function") or {}).get("name")}}
+        else:
+            choice = "auto"  # allowed_tools / built-in tool choices
+    elif choice not in ("auto", "none", "required"):
+        raise ApiError(400, f"unsupported tool_choice {choice!r}", "tool_choice")
+    q = {"messages": msgs, "tools": tools, "tool_choice": choice, "_force_tool": True}
+    for k in ("temperature", "top_p", "seed", "stop", "repetition_penalty"):
+        if p.get(k) is not None:
+            q[k] = p[k]
+    if p.get("max_output_tokens") is not None:
+        q["max_tokens"] = p["max_output_tokens"]
+    fmt = (p.get("text") or {}).get("format") or {"type": "text"}
+    if fmt.get("type") == "json_object":
+        q["response_format"] = {"type": "json_object"}
+    elif fmt.get("type") == "json_schema":
+        q["response_format"] = {"type": "json_schema", "json_schema": {"name": fmt.get("name"), "schema": fmt.get("schema")}}
+    elif fmt.get("type") != "text":
+        raise ApiError(400, f"unsupported text.format type {fmt.get('type')!r}", "text.format.type")
+    reasoning = p.get("reasoning")
+    thinking = isinstance(reasoning, dict) and reasoning.get("effort") not in ("none", "minimal")
+    ctk = dict(p.get("chat_template_kwargs") or {})
+    ctk.setdefault("enable_thinking", thinking)
+    q["chat_template_kwargs"] = ctk
+    return q, conv
+
+
+# ------------------------------------------------------------------------------------------
 class App:
     def __init__(self, a):
         self.tok = Tokenizer.from_file(a.tokenizer)
@@ -401,6 +526,9 @@ class App:
         self.max_seq = self.pool.engines[0].max_seq
         self.default_max = a.default_max_tokens
         self.template = a.chat_template
+        self.responses = OrderedDict()  # id -> (response object, conversation); bounded, oldest dropped
+        self.responses_max = a.max_stored_responses
+        self.responses_lock = threading.Lock()
         self.eos_ids = {self.tok.token_to_id(t) for t in ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|end_of_text|>")} - {None}
         # constrained-JSON fallback: single-character tokens, structure first (always makes progress)
         chars = '{}[]":,0" ' + "123456789-.eE+nulltrfase" + "".join(chr(c) for c in range(0x20, 0x7F))
@@ -533,6 +661,138 @@ class App:
         finally:
             self.pool.release(e)
 
+    # --- chat core, shared by /v1/chat/completions and /v1/responses
+    def prepare_chat(self, p):
+        """Chat-completions request fields -> job (prompt ids + how to read the output back).
+        Internal flag p["_force_tool"] (Responses API): with tool_choice "required" or a named function,
+        the call itself is grammar-constrained JSON (named / single tool: only its arguments object)."""
+        msgs = p.get("messages")
+        if not isinstance(msgs, list) or not msgs:
+            raise ValueError("messages must be a non-empty list")
+        tools = p.get("tools") or []
+        choice = p.get("tool_choice", "auto")
+        if choice == "none":
+            tools = []
+        elif isinstance(choice, dict):  # a named function: offer only that one
+            name = choice.get("function", {}).get("name")
+            tools = [t for t in tools if t.get("function", {}).get("name") == name]
+        thinking = bool((p.get("chat_template_kwargs") or {}).get("enable_thinking", False))
+        if self.template != "qwen3":
+            if tools:
+                raise ValueError("tools need the qwen3 chat template")
+            thinking = False
+        force = bool(p.get("_force_tool") and tools and (choice == "required" or isinstance(choice, dict)))
+        prefix = suffix = ""
+        rf = (p.get("response_format") or {}).get("type", "text")
+        if rf in ("json_object", "json_schema"):
+            if tools:
+                raise ValueError("response_format json cannot be combined with tools")
+            thinking = False
+            p = {**p, "_json": True}
+            schema = ((p.get("response_format") or {}).get("json_schema") or {}).get("schema")
+            # the grammar guarantees valid JSON; the instruction (and schema) steer the content
+            hint = "Respond with a JSON object."
+            if schema is not None:
+                hint = "Respond with a JSON object that matches this JSON schema:\n" + json.dumps(schema, ensure_ascii=False)
+            if msgs[0].get("role") in ("system", "developer"):
+                msgs = [{**msgs[0], "content": content_text(msgs[0].get("content")) + "\n\n" + hint}] + msgs[1:]
+            else:
+                msgs = [{"role": "system", "content": hint}] + msgs
+        if force:
+            thinking = False
+            p = {**p, "_json": True}
+        if self.template == "qwen3":
+            prompt = render_chat(msgs, [t.get("function", t) if t.get("type") == "function" else t for t in tools], thinking)
+        else:
+            prompt = render_plain(msgs, self.template)
+        if force and len(tools) == 1:
+            name = tools[0].get("function", tools[0]).get("name", "")
+            prefix = '<tool_call>\n{"name": ' + json.dumps(name, ensure_ascii=False) + ', "arguments": '
+            suffix = "}\n</tool_call>"
+        elif force:
+            prefix, suffix = "<tool_call>\n", "\n</tool_call>"
+        elif tools and choice == "required":
+            prefix = "<tool_call>\n"
+        prompt += prefix
+        ids = self.tok.encode(prompt, add_special_tokens=False).ids
+        return {"ids": ids, "p": p, "tools": tools, "thinking": thinking, "prefix": prefix, "suffix": suffix}
+
+    def chat_generate(self, job, emit=None):
+        """Run a prepared chat job. emit(kind, text) streams kind "reasoning" / "content" deltas; tool calls
+        (and anything after "<tool_call>") are held back. Returns dict(r, finish, calls, reasoning, content):
+        reasoning / content are the full texts when not streaming (content None if only tool calls)."""
+        tools, thinking, p, ids = job["tools"], job["thinking"], job["p"], job["ids"]
+
+        def split_reasoning(text):
+            if not thinking:
+                return None, text
+            if "</think>" not in text:  # still reasoning when max_tokens ran out
+                return text.replace("<think>", "").strip(), ""
+            r, ans = text.split("</think>", 1)
+            return r.replace("<think>", "").strip(), ans.lstrip("\n")
+
+        if emit is None:
+            r = self.run(ids, p, None)
+            text = job["prefix"] + r["text"] + (job["suffix"] if r["finish"] == "stop" else "")
+            reasoning, text = split_reasoning(text)
+            calls = parse_tool_calls(text) if tools else []
+            content = text
+            if calls:
+                content = TOOL_CALL_RE.sub("", text).strip() or None
+            return {"r": r, "finish": "tool_calls" if calls else r["finish"], "calls": calls,
+                    "reasoning": reasoning, "content": content}
+
+        state = {"buf": "", "sent": 0, "in_think": thinking, "held": bool(job["prefix"])}
+
+        def cb(delta):
+            state["buf"] += delta
+            buf = state["buf"]
+            while state["sent"] < len(buf):
+                rest = buf[state["sent"]:]
+                if state["in_think"]:
+                    k = rest.find("</think>")
+                    if k < 0:
+                        safe = len(rest) - len("</think>") + 1
+                        if safe > 0:
+                            emit("reasoning", rest[:safe].replace("<think>", ""))
+                            state["sent"] += safe
+                        return
+                    if k:
+                        emit("reasoning", rest[:k].replace("<think>", ""))
+                    state["sent"] += k + len("</think>")
+                    state["in_think"] = False
+                    continue
+                if state["held"]:
+                    return
+                if tools:
+                    k = rest.find("<tool_call>")
+                    if k >= 0:
+                        if rest[:k].strip():
+                            emit("content", rest[:k])
+                        state["sent"] += k
+                        state["held"] = True
+                        return
+                    safe = len(rest) - len("<tool_call>") + 1
+                    if safe <= 0:
+                        return
+                    rest = rest[:safe]
+                emit("content", rest)
+                state["sent"] += len(rest)
+
+        r = self.run(ids, p, cb)
+        tail = state["buf"][state["sent"]:]
+        finish, calls = r["finish"], []
+        if state["held"] or tools:
+            text = job["prefix"] + tail + (job["suffix"] if r["finish"] == "stop" else "")
+            calls = parse_tool_calls(text) if tools else []
+            if calls:
+                finish = "tool_calls"
+            elif text.strip():
+                emit("content", text)
+        elif tail and not state["in_think"]:
+            emit("content", tail)
+        return {"r": r, "finish": finish, "calls": calls, "reasoning": None, "content": None}
+
 
 def make_handler(app):
     class H(BaseHTTPRequestHandler):
@@ -571,7 +831,35 @@ def make_handler(app):
                 return self.send_json(200, {"object": "list", "data": [
                     {"id": app.model_name, "object": "model", "created": 0, "owned_by": "llm.asm",
                      "max_model_len": app.max_seq}]})
+            rid = self.response_id()
+            if rid is not None:
+                with app.responses_lock:
+                    ent = app.responses.get(rid)
+                if ent is None:
+                    return self.api_error(ApiError(404, f"No response found with id '{rid}'.", code="not_found"))
+                return self.send_json(200, ent[0])
             self.error(404, f"no route {self.path}")
+
+        def do_DELETE(self):
+            if not self.authorized():
+                return
+            rid = self.response_id()
+            if rid is None:
+                return self.error(404, f"no route {self.path}")
+            with app.responses_lock:
+                ent = app.responses.pop(rid, None)
+            if ent is None:
+                return self.api_error(ApiError(404, f"No response found with id '{rid}'.", code="not_found"))
+            self.send_json(200, {"id": rid, "object": "response", "deleted": True})
+
+        def response_id(self):
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path.startswith("/v1/responses/") and path.count("/") == 3:
+                return path[len("/v1/responses/"):]
+            return None
+
+        def api_error(self, e):
+            self.send_json(e.status, {"error": {"message": str(e), "type": e.typ, "param": e.param, "code": e.code}})
 
         def do_POST(self):
             if not self.authorized():
@@ -581,6 +869,8 @@ def make_handler(app):
                 p = json.loads(self.rfile.read(n) or b"{}")
             except (ValueError, json.JSONDecodeError):
                 return self.error(400, "body is not valid JSON")
+            if not isinstance(p, dict):
+                return self.error(400, "body must be a JSON object")
             if int(p.get("n", 1) or 1) != 1:
                 return self.error(400, "only n = 1 is supported")
             try:
@@ -588,7 +878,11 @@ def make_handler(app):
                     return self.chat(p)
                 if self.path == "/v1/completions":
                     return self.completion(p)
+                if self.path.split("?", 1)[0] == "/v1/responses":
+                    return self.responses_api(p)
                 self.error(404, f"no route {self.path}")
+            except ApiError as e:
+                self.api_error(e)
             except ValueError as e:
                 self.error(400, str(e))
             except EngineError as e:
@@ -617,133 +911,222 @@ def make_handler(app):
                     "total_tokens": len(ids) + r["n_gen"], "prompt_tokens_details": {"cached_tokens": r["n_cached"]}}
 
         def chat(self, p):
-            msgs = p.get("messages")
-            if not isinstance(msgs, list) or not msgs:
-                raise ValueError("messages must be a non-empty list")
-            tools = p.get("tools") or []
-            choice = p.get("tool_choice", "auto")
-            if choice == "none":
-                tools = []
-            elif isinstance(choice, dict):  # a named function: offer only that one
-                name = choice.get("function", {}).get("name")
-                tools = [t for t in tools if t.get("function", {}).get("name") == name]
-            thinking = bool((p.get("chat_template_kwargs") or {}).get("enable_thinking", False))
-            if app.template != "qwen3":
-                if tools:
-                    raise ValueError("tools need the qwen3 chat template")
-                thinking = False
-            rf = (p.get("response_format") or {}).get("type", "text")
-            if rf in ("json_object", "json_schema"):
-                if tools:
-                    raise ValueError("response_format json cannot be combined with tools")
-                thinking = False
-                p = {**p, "_json": True}
-                schema = ((p.get("response_format") or {}).get("json_schema") or {}).get("schema")
-                # the grammar guarantees valid JSON; the instruction (and schema) steer the content
-                hint = "Respond with a JSON object."
-                if schema is not None:
-                    hint = "Respond with a JSON object that matches this JSON schema:\n" + json.dumps(schema, ensure_ascii=False)
-                if msgs[0].get("role") in ("system", "developer"):
-                    msgs = [{**msgs[0], "content": content_text(msgs[0].get("content")) + "\n\n" + hint}] + msgs[1:]
-                else:
-                    msgs = [{"role": "system", "content": hint}] + msgs
-            if app.template == "qwen3":
-                prompt = render_chat(msgs, [t.get("function", t) if t.get("type") == "function" else t for t in tools], thinking)
-            else:
-                prompt = render_plain(msgs, app.template)
-            if tools and choice == "required":
-                prompt += "<tool_call>\n"
-            ids = app.tok.encode(prompt, add_special_tokens=False).ids
+            job = app.prepare_chat(p)
+            ids = job["ids"]
             cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
             base = {"id": cid, "created": created, "model": app.model_name}
 
-            def split_reasoning(text):
-                if not thinking:
-                    return None, text
-                if "</think>" not in text:  # still reasoning when max_tokens ran out
-                    return text.replace("<think>", "").strip(), ""
-                r, ans = text.split("</think>", 1)
-                return r.replace("<think>", "").strip(), ans.lstrip("\n")
-
             if not p.get("stream"):
-                r = app.run(ids, p, None)
-                text = ("<tool_call>\n" + r["text"]) if (tools and choice == "required") else r["text"]
-                reasoning, text = split_reasoning(text)
-                msg = {"role": "assistant", "content": text}
-                calls = parse_tool_calls(text) if tools else []
-                finish = r["finish"]
-                if calls:
-                    msg["content"] = TOOL_CALL_RE.sub("", text).strip() or None
-                    msg["tool_calls"] = calls
-                    finish = "tool_calls"
-                if reasoning is not None:
-                    msg["reasoning_content"] = reasoning
-                ch = {"index": 0, "message": msg, "finish_reason": finish,
+                g = app.chat_generate(job)
+                r = g["r"]
+                msg = {"role": "assistant", "content": g["content"]}
+                if g["calls"]:
+                    msg["tool_calls"] = g["calls"]
+                if g["reasoning"] is not None:
+                    msg["reasoning_content"] = g["reasoning"]
+                ch = {"index": 0, "message": msg, "finish_reason": g["finish"],
                       "logprobs": {"content": r["logprobs"]} if r["logprobs"] is not None else None}
                 return self.send_json(200, {**base, "object": "chat.completion", "choices": [ch],
                                             "usage": self.usage(ids, r)})
 
-            # streaming: text deltas as they come; tool calls (and anything after "<tool_call>")
-            # are held back and sent as one tool_calls delta at the end
+            # streaming: text deltas as they come; tool calls are sent as one tool_calls delta at the end
             self.sse_start()
             chunk = lambda delta, fin=None: {**base, "object": "chat.completion.chunk",  # noqa: E731
                                              "choices": [{"index": 0, "delta": delta, "finish_reason": fin}]}
             self.sse(chunk({"role": "assistant", "content": ""}))
-            state = {"buf": "", "sent": 0, "in_think": thinking, "held": tools and choice == "required"}
-
-            def cb(delta):
-                state["buf"] += delta
-                buf = state["buf"]
-                while state["sent"] < len(buf):
-                    rest = buf[state["sent"]:]
-                    if state["in_think"]:
-                        k = rest.find("</think>")
-                        if k < 0:
-                            safe = len(rest) - len("</think>") + 1
-                            if safe > 0:
-                                self.sse(chunk({"reasoning_content": rest[:safe].replace("<think>", "")}))
-                                state["sent"] += safe
-                            return
-                        if k:
-                            self.sse(chunk({"reasoning_content": rest[:k].replace("<think>", "")}))
-                        state["sent"] += k + len("</think>")
-                        state["in_think"] = False
-                        continue
-                    if state["held"]:
-                        return
-                    if tools:
-                        k = rest.find("<tool_call>")
-                        if k >= 0:
-                            if rest[:k].strip():
-                                self.sse(chunk({"content": rest[:k]}))
-                            state["sent"] += k
-                            state["held"] = True
-                            return
-                        safe = len(rest) - len("<tool_call>") + 1
-                        if safe <= 0:
-                            return
-                        rest = rest[:safe]
-                    self.sse(chunk({"content": rest}))
-                    state["sent"] += len(rest)
-
-            r = app.run(ids, p, cb)
-            tail = state["buf"][state["sent"]:]
-            finish = r["finish"]
-            if state["held"] or tools:
-                text = ("<tool_call>\n" if (tools and choice == "required") else "") + tail
-                calls = parse_tool_calls(text) if tools else []
-                if calls:
-                    self.sse(chunk({"tool_calls": [{"index": j, **c} for j, c in enumerate(calls)]}))
-                    finish = "tool_calls"
-                elif text.strip():
-                    self.sse(chunk({"content": text}))
-            elif tail and not state["in_think"]:
-                self.sse(chunk({"content": tail}))
-            final = chunk({}, finish)
+            g = app.chat_generate(job, lambda kind, s: self.sse(
+                chunk({"reasoning_content" if kind == "reasoning" else "content": s})))
+            if g["calls"]:
+                self.sse(chunk({"tool_calls": [{"index": j, **c} for j, c in enumerate(g["calls"])]}))
+            final = chunk({}, g["finish"])
             if (p.get("stream_options") or {}).get("include_usage"):
-                final["usage"] = self.usage(ids, r)
+                final["usage"] = self.usage(ids, g["r"])
             self.sse(final)
             self.sse_end()
+
+        # --- /v1/responses (OpenAI Responses API), translated to the chat core
+        def sse_event(self, obj):
+            """Responses-style SSE: `event: <type>` + `data: <json>`. A client that went away is
+            remembered (the generation still finishes, so the engine is not restarted)."""
+            if getattr(self, "gone", False):
+                return
+            data = (f"event: {obj['type']}\ndata: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
+            try:
+                self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                self.wfile.flush()
+            except OSError:
+                self.gone = True
+
+        def responses_api(self, p):
+            if p.get("background"):
+                raise ApiError(400, "background responses are not supported", "background")
+            prev_id = p.get("previous_response_id")
+            history = []
+            if prev_id:
+                with app.responses_lock:
+                    ent = app.responses.get(prev_id)
+                if ent is None:
+                    raise ApiError(400, f"Previous response with id '{prev_id}' not found.",
+                                   "previous_response_id", "previous_response_not_found")
+                history = json.loads(json.dumps(ent[1]))
+            try:
+                q, conv = responses_to_chat(p, history)
+                job = app.prepare_chat(q)
+                if len(job["ids"]) >= app.max_seq:
+                    raise ValueError(f"prompt has {len(job['ids'])} tokens; the context is {app.max_seq}")
+                if q.get("max_tokens") is not None and int(q["max_tokens"]) < 1:
+                    raise ApiError(400, "max_output_tokens must be >= 1", "max_output_tokens")
+            except (ValueError, TypeError, AttributeError) as e:
+                raise ApiError(400, str(e)) from e
+            ids = job["ids"]
+            rs = p.get("reasoning") if isinstance(p.get("reasoning"), dict) else {}
+            resp = {"id": "resp_" + uuid.uuid4().hex, "object": "response", "created_at": int(time.time()),
+                    "status": "in_progress", "background": False, "error": None, "incomplete_details": None,
+                    "instructions": p.get("instructions"), "max_output_tokens": p.get("max_output_tokens"),
+                    "model": app.model_name, "output": [], "parallel_tool_calls": p.get("parallel_tool_calls", True),
+                    "previous_response_id": prev_id,
+                    "reasoning": {"effort": rs.get("effort"), "summary": rs.get("summary")},
+                    "store": p.get("store", True) is not False,
+                    "temperature": p.get("temperature") if p.get("temperature") is not None else 0.7,
+                    "text": {"format": (p.get("text") or {}).get("format") or {"type": "text"}},
+                    "tool_choice": p.get("tool_choice", "auto"), "tools": p.get("tools") or [],
+                    "top_p": p.get("top_p") if p.get("top_p") is not None else 0.8,
+                    "truncation": p.get("truncation") or "disabled", "usage": None, "user": p.get("user"),
+                    "metadata": p.get("metadata") or {}}
+            new_id = lambda pre: pre + "_" + uuid.uuid4().hex  # noqa: E731
+            msg_item = lambda: {"type": "message", "id": new_id("msg"), "status": "in_progress",  # noqa: E731
+                                "role": "assistant", "content": []}
+            text_part = lambda t: {"type": "output_text", "text": t, "annotations": [], "logprobs": []}  # noqa: E731
+            fc_item = lambda c: {"type": "function_call", "id": new_id("fc"), "call_id": c["id"],  # noqa: E731
+                                 "name": c["function"]["name"], "arguments": c["function"]["arguments"],
+                                 "status": "completed"}
+
+            def finish(g):
+                r = g["r"]
+                incomplete = g["finish"] == "length"
+                resp["status"] = "incomplete" if incomplete else "completed"
+                if incomplete:
+                    resp["incomplete_details"] = {"reason": "max_output_tokens"}
+                reasoning = "".join(s["text"] for it in resp["output"] if it["type"] == "reasoning" for s in it["summary"])
+                rt = min(len(app.tok.encode(reasoning, add_special_tokens=False).ids), r["n_gen"]) if reasoning else 0
+                resp["usage"] = {"input_tokens": len(ids), "input_tokens_details": {"cached_tokens": r["n_cached"]},
+                                 "output_tokens": r["n_gen"], "output_tokens_details": {"reasoning_tokens": rt},
+                                 "total_tokens": len(ids) + r["n_gen"]}
+                text = "".join(c["text"] for it in resp["output"] if it["type"] == "message" for c in it["content"])
+                resp["output_text"] = text
+                if resp["store"]:
+                    turn = {"role": "assistant", "content": text}
+                    if g["calls"]:
+                        turn["tool_calls"] = g["calls"]
+                    with app.responses_lock:
+                        app.responses[resp["id"]] = (resp, conv + [turn])
+                        while len(app.responses) > max(app.responses_max, 0):
+                            app.responses.popitem(last=False)
+
+            if not p.get("stream"):
+                g = app.chat_generate(job)
+                status = "incomplete" if g["finish"] == "length" else "completed"
+                if g["reasoning"]:
+                    resp["output"].append({"type": "reasoning", "id": new_id("rs"),
+                                           "summary": [{"type": "summary_text", "text": g["reasoning"]}]})
+                if g["content"] or not g["calls"]:
+                    resp["output"].append({**msg_item(), "status": status, "content": [text_part(g["content"] or "")]})
+                resp["output"] += [fc_item(c) for c in g["calls"]]
+                finish(g)
+                return self.send_json(200, resp)
+
+            # streaming: typed events, each with a sequence_number
+            seq = [0]
+
+            def ev(typ, **kw):
+                self.sse_event({"type": typ, "sequence_number": seq[0], **kw})
+                seq[0] += 1
+
+            cur = {"kind": None, "item": None, "text": ""}
+
+            def close_current(status="completed"):
+                kind, item, i = cur["kind"], cur["item"], len(resp["output"]) - 1
+                if kind == "reasoning":
+                    part = {"type": "summary_text", "text": cur["text"]}
+                    ev("response.reasoning_summary_text.done", item_id=item["id"], output_index=i, summary_index=0,
+                       text=cur["text"])
+                    ev("response.reasoning_summary_part.done", item_id=item["id"], output_index=i, summary_index=0,
+                       part=part)
+                    item["summary"] = [part]
+                elif kind == "content":
+                    part = text_part(cur["text"])
+                    ev("response.output_text.done", item_id=item["id"], output_index=i, content_index=0,
+                       text=cur["text"], logprobs=[])
+                    ev("response.content_part.done", item_id=item["id"], output_index=i, content_index=0, part=part)
+                    item["content"], item["status"] = [part], status
+                if kind:
+                    ev("response.output_item.done", output_index=i, item=item)
+                cur.update(kind=None, item=None, text="")
+
+            def open_item(kind):
+                close_current()
+                item = {"type": "reasoning", "id": new_id("rs"), "summary": []} if kind == "reasoning" else msg_item()
+                resp["output"].append(item)
+                i = len(resp["output"]) - 1
+                cur.update(kind=kind, item=item, text="")
+                ev("response.output_item.added", output_index=i, item=item)
+                if kind == "reasoning":
+                    ev("response.reasoning_summary_part.added", item_id=item["id"], output_index=i, summary_index=0,
+                       part={"type": "summary_text", "text": ""})
+                else:
+                    ev("response.content_part.added", item_id=item["id"], output_index=i, content_index=0,
+                       part=text_part(""))
+
+            def emit(kind, s):
+                if not s:
+                    return
+                if cur["kind"] != kind:
+                    open_item(kind)
+                cur["text"] += s
+                i, iid = len(resp["output"]) - 1, cur["item"]["id"]
+                if kind == "reasoning":
+                    ev("response.reasoning_summary_text.delta", item_id=iid, output_index=i, summary_index=0, delta=s)
+                else:
+                    ev("response.output_text.delta", item_id=iid, output_index=i, content_index=0, delta=s, logprobs=[])
+
+            self.sse_start()
+            ev("response.created", response=resp)
+            ev("response.in_progress", response=resp)
+            try:
+                g = app.chat_generate(job, emit)
+            except (ValueError, EngineError) as e:
+                resp["status"] = "failed"
+                resp["error"] = {"code": "server_error", "message": str(e)}
+                ev("response.failed", response=resp)
+                return self.sse_close()
+            status = "incomplete" if g["finish"] == "length" else "completed"
+            if cur["kind"] == "reasoning":
+                close_current()
+            if cur["kind"] is None and not g["calls"]:
+                open_item("content")  # a response without tool calls always has a message item
+            close_current(status)
+            for c in g["calls"]:
+                item = fc_item(c)
+                resp["output"].append(item)
+                i = len(resp["output"]) - 1
+                ev("response.output_item.added", output_index=i,
+                   item={**item, "arguments": "", "status": "in_progress"})
+                ev("response.function_call_arguments.delta", item_id=item["id"], output_index=i,
+                   delta=item["arguments"])
+                ev("response.function_call_arguments.done", item_id=item["id"], output_index=i,
+                   name=item["name"], arguments=item["arguments"])
+                ev("response.output_item.done", output_index=i, item=item)
+            finish(g)
+            ev("response.incomplete" if resp["status"] == "incomplete" else "response.completed", response=resp)
+            self.sse_close()
+
+        def sse_close(self):
+            if not getattr(self, "gone", False):
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
 
         def completion(self, p):
             prompt = p.get("prompt", "")
@@ -798,6 +1181,8 @@ def main():
     ap.add_argument("--engines", type=int, default=1, help="parallel engines (each holds its own KV cache)")
     ap.add_argument("--ctx", type=int, default=4096, help="context length per engine")
     ap.add_argument("--default-max-tokens", type=int, default=1024)
+    ap.add_argument("--max-stored-responses", type=int, default=256,
+                    help="responses kept in memory for previous_response_id / GET /v1/responses/{id}")
     ap.add_argument("--model-name", help="name reported by /v1/models (default: file name)")
     ap.add_argument("--api-key", default=os.environ.get("LLMASM_API_KEY"))
     ap.add_argument("--chat-template", choices=("qwen3", "chatml", "llama3"), default="qwen3",

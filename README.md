@@ -129,10 +129,10 @@ GPU and weights).
 make gpu
 python3 scripts/gguf_q2_to_asmbin.py --gguf Ternary-Bonsai-1.7B-Q2_0.gguf --tokenizer tokenizer.json --out models/tb17.asmbin
 ./build/asm-llm-gpu -m models/tb17.asmbin -p "Explain how a CPU cache works." -n 256
-python3 scripts/server.py --model models/tb17.asmbin --tokenizer tokenizer.json --port 8080   # /v1/chat/completions
+python3 scripts/server.py --model models/tb17.asmbin --tokenizer tokenizer.json --port 8080   # /v1/chat/completions, /v1/responses
 ```
 
-Build, models, server features (streaming, tools, JSON mode, logprobs), benchmarks and tests:
+Build, models, server features (chat completions + Responses API, streaming, tools, JSON mode, logprobs), benchmarks and tests:
 **[01-qwen3-inference/GPU.md](01-qwen3-inference/GPU.md)**.
 
 ### 2. Boot Bare-Metal Qwen3-0.6B OS in 29 KB (`02-baremetal-os/`)
