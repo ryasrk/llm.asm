@@ -74,7 +74,7 @@ HARD RULES (a trusted judge checks every one; breaking one rejects the attempt):
 
 WORKFLOW (you are in a git worktree of the repo; your cwd is its root):
 - Regenerate + unit test (must print ALL PASS):
-    python3 scripts/gen_t2_ptx.py > /tmp/k.inc && {config.PY} scripts/test_ptx.py shared/kernels.ptx /tmp/k.inc
+    python3 scripts/gen_t2_ptx.py > /tmp/k.inc && flock -s ~/LLM/.gpu.lock {config.PY} scripts/test_ptx.py shared/kernels.ptx /tmp/k.inc
 - A/B timing against the current kernel (ratio > 1 means yours is faster):
     python3 scripts/gen_t2_ptx.py > /tmp/k.inc && git show {base}:scripts/gen_t2_ptx.py > /tmp/base_gen.py && \\
     python3 /tmp/base_gen.py > /tmp/base.inc && \\
@@ -92,8 +92,9 @@ WORKFLOW (you are in a git worktree of the repo; your cwd is its root):
   then stop. Always name the technique in `tag`, also when it did not help: measured negative results
   are kept as lessons so nobody repeats them. If you find no improvement, restore the generator
   (git checkout scripts/gen_t2_ptx.py) and still write the notes.
-  The GPU is shared with other proposers and the judge: always take the lock (flock) for timing,
-  never for tests, and hold it only for one benchmark command at a time.
+  The GPU is shared with other proposers and the judge (a readers-writer lock): run every GPU test
+  or engine run under `flock -s ~/LLM/.gpu.lock` (shared) and every benchmark under
+  `flock ~/LLM/.gpu.lock` (exclusive), one command at a time; never hold the lock while thinking.
 
 CURRENT BASE: {task['base_line']}
 
@@ -129,7 +130,7 @@ class ClaudeProposer:
             box += ["--bind", gitdir, gitdir]
         lock = h / "LLM/.gpu.lock"
         lock.touch()
-        box += ["--bind", str(lock), str(lock)]  # shared GPU timing lock
+        box += ["--bind", str(lock), str(lock)]  # shared GPU lock (flock -s for tests, flock for timing)
         for d in self.secret:
             box += ["--tmpfs", str(d)]
         return box + ["claude", "-p", prompt, "--permission-mode", "bypassPermissions", "--model", self.model,

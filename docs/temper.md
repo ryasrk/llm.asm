@@ -9,7 +9,7 @@ The name comes from tempering steel: heat, test, keep only what holds.
 
 ```bash
 PY=~/LLM/.venv/bin/python
-$PY -m temper selftest                      # verify the harness itself with replays (no LLM, ~10 min)
+$PY -m temper selftest                      # verify the harness itself with replays (no LLM, ~25 min)
 $PY -m temper gate                          # judge your working-copy scripts/gen_t2_ptx.py vs HEAD
 $PY -m temper run --target matvec_t2q --steps 2 --model opus --budget 5
 $PY -m temper run --target matvec_t2q --k 2 --mode parallel --steps 2 --budget 3 --max-cost 20
@@ -79,9 +79,9 @@ time, so the two are pipelined.
 - **One judge, many proposers.** In parallel mode every proposer of a step gets its own worktree and
   sandbox and runs in its own thread (at most `--max-parallel`). Finished proposals go into a queue;
   the main thread, the only one that talks to the (not thread-safe) judge, evaluates them one at a
-  time in completion order while the others are still working. GPU timing stays serialized by the
-  flock on `~/LLM/.gpu.lock`, which both the judge and the proposers' own benchmarks take; unit tests
-  and generation do not take it. Within a step every candidate is judged against the same base; the
+  time in completion order while the others are still working. The readers-writer flock on
+  `~/LLM/.gpu.lock` keeps timing clean: benchmarks (judge and proposers) take it exclusive, tests and
+  engine runs take it shared (proposers are told to use `flock -s` / `flock`). Within a step every candidate is judged against the same base; the
   step then composes the winners (each winner's `delta.diff` relative to the step's starting point,
   applied together), confirms the best with the full KL / identity gate and keeps it.
 - **Diversity.** With K > 1 each proposer gets an *angle*: a technique family of its flavor
