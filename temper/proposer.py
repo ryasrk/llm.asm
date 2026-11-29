@@ -90,8 +90,11 @@ WORKFLOW (you are in a git worktree of the repo; your cwd is its root):
     measured: <your own median_ratio / test result>
     result: gain | no gain
   then stop. Always name the technique in `tag`, also when it did not help: measured negative results
-  are kept as lessons so nobody repeats them. If you find no improvement, restore the generator
-  (git checkout scripts/gen_t2_ptx.py) and still write the notes.
+  are kept as lessons so nobody repeats them. If your change is correct and measured a REPEATABLE gain
+  that is below the 2% margin (e.g. +1% in two runs), LEAVE IT IN and submit it: the search keeps such
+  near-misses and composes them with others (two +1% changes can clear the margin together). Only if
+  it is slower, neutral or incorrect, restore the generator (git checkout scripts/gen_t2_ptx.py) and
+  still write the notes.
   The GPU is shared with other proposers and the judge (a readers-writer lock): run every GPU test
   or engine run under `flock -s ~/LLM/.gpu.lock` (shared) and every benchmark under
   `flock ~/LLM/.gpu.lock` (exclusive), one command at a time; never hold the lock while thinking.
