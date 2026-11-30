@@ -411,6 +411,44 @@ class StreamCoreTest(unittest.TestCase):
         self.assertEqual(g["calls"][0]["function"]["name"], "f")
 
 
+class CancelTest(unittest.TestCase):
+    """A client that disconnects in the middle of a stream (Esc in an agent UI, a timeout) must not
+    leave its unread tokens in the engine: the next request on that engine has to get its own
+    answer. One engine, so the second request is guaranteed to reuse it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = Server()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+
+    def chat(self, content, max_tokens=24):
+        c, r = self.srv.post("/v1/chat/completions", {"messages": [{"role": "user", "content": content}],
+                                                      "max_tokens": max_tokens, "temperature": 0})
+        self.assertEqual(c, 200, r)
+        return r["choices"][0]["message"]["content"]
+
+    def test_cancelled_stream_does_not_leak(self):
+        want = self.chat("Say hello.")
+        body = json.dumps({"messages": [{"role": "user", "content": "Count from 1 to 300, one number per line."}],
+                           "max_tokens": 400, "temperature": 0, "stream": True}).encode()
+        req = urllib.request.Request(self.srv.url("/v1/chat/completions"), body, {"Content-Type": "application/json"})
+        f = urllib.request.urlopen(req, timeout=60)
+        got = 0
+        for line in f:                     # read a few chunks, then hang up mid-stream
+            if line.startswith(b"data: {"):
+                got += 1
+                if got >= 3:
+                    break
+        f.fp.raw._sock.shutdown(socket.SHUT_RDWR) if hasattr(f.fp, "raw") else None
+        f.close()
+        time.sleep(0.5)
+        for _ in range(2):                 # the engine must be clean for every following request
+            self.assertEqual(self.chat("Say hello."), want)
+
+
 if __name__ == "__main__":
     for path in (BIN, MODEL, TOKENIZER):
         if not os.path.exists(path):

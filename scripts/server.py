@@ -222,6 +222,7 @@ class Engine:
                f"{round(penalty * 1000)} {lp} {len(stops)} {len(ids)} {1 if chooser else 0}\n")
         body = "".join(s.encode().hex() + "\n" for s in stops) + ",".join(map(str, ids)) + "\n"
         out = []
+        clean = False   # True once the engine is idle again (its "E" or "X" line was read)
         try:
             self.proc.stdin.write(hdr + body)
             self.proc.stdin.flush()
@@ -249,13 +250,25 @@ class Engine:
                     n_gen = int(f[2])
                     # KV holds the prompt and every generated token except the last one
                     self.cached = list(ids) + out[:max(n_gen - 1, 0)]
+                    clean = True
                     yield ("E", f[1], n_gen, int(f[3]), int(f[4]))
                     return
                 elif f[0] == "X":
+                    clean = True
                     raise ValueError(line[2:].strip())
         except (BrokenPipeError, EngineError, OSError) as e:
+            clean = True        # restarted right here
             self.restart()
             raise EngineError(f"engine {self.idx} died ({e}); restarted") from e
+        finally:
+            if not clean:
+                # The consumer stopped mid-generation (client disconnected, GeneratorExit). The engine
+                # is still writing this reply; handing it back as is would feed those tokens to the
+                # next request. Restart it (bounded ~1-2 s) instead of draining up to max_tokens.
+                try:
+                    self.restart()
+                except EngineError:
+                    pass
 
     def restart(self):
         try:
