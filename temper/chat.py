@@ -30,12 +30,14 @@ providers are remembered in ~/.config/temper/ (keys: providers.json, mode 0600, 
 """
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import re
 import readline  # noqa: F401  (line editing + history for input())
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import textwrap
@@ -154,41 +156,97 @@ def choose(title, items, allow_text=False):
 # ---------------------------------------------------------------- local llm.asm server
 
 class LocalServer:
+    """The llm.asm OpenAI-compatible server for local models. A running server is reused only when
+    its /health server_version matches the hash of this checkout's scripts/server.py; otherwise
+    (older code, another program on the port) we start our own on the next free port 8080-8099."""
     proc = None
+    url = LOCAL_URL
 
     @staticmethod
-    def up():
+    def my_version():
         try:
-            return providers.list_models("local", LOCAL_URL, timeout=3)
+            return hashlib.sha256((config.ROOT / "scripts/server.py").read_bytes()).hexdigest()[:16]
+        except OSError:
+            return None
+
+    @staticmethod
+    def health(url):
+        try:
+            with urllib.request.urlopen(url.rsplit("/v1", 1)[0] + "/health", timeout=2) as r:
+                return json.loads(r.read().decode())
         except Exception:  # noqa: BLE001
             return None
 
+    @staticmethod
+    def up(url=None):
+        try:
+            return providers.list_models("local", url or LocalServer.url, timeout=3)
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def port_free(port):
+        with socket.socket() as sk:
+            try:
+                sk.bind(("127.0.0.1", port))
+                return True
+            except OSError:
+                return False
+
     @classmethod
     def ensure(cls, logdir):
-        ids = cls.up()
-        if ids:
-            return ids[0]
+        if cls.proc and cls.proc.poll() is None:
+            ids = cls.up(cls.url)
+            if ids:
+                return ids[0]
+        mine = cls.my_version()
+        port = None
+        for p in range(8080, 8100):
+            url = f"http://127.0.0.1:{p}/v1"
+            h = cls.health(url)
+            if h is not None:
+                if mine and h.get("server_version") == mine:
+                    ids = cls.up(url)
+                    if ids:
+                        cls.url = url
+                        return ids[0]
+                print(f"{YEL}port {p}: an llm.asm server running "
+                      f"{'older code' if h.get('server_version') != mine else 'an unreachable model list'}; "
+                      f"not reused{RST}")
+                continue
+            if cls.port_free(p):
+                port = p
+                break
+        if port is None:
+            print(f"{RED}no free port in 8080-8099 for the local server{RST}")
+            return None
         # int8 KV cache: the 16K context (the agent brief alone is ~9K tokens) fits in ~1 GB of VRAM
         gpu_bin = next((b for d in (config.ROOT, config.HOME / "LLM/llm.asm") for b in
                         (d / "build/asm-llm-gpu-kv8", d / "build/asm-llm-gpu") if b.exists()), None)
         if not gpu_bin or not config.MODEL.exists():
             print(f"{RED}no GPU build or model for the local server ({config.MODEL}){RST}")
             return None
-        print(f"{DIM}starting llm.asm server on {LOCAL_URL} ({gpu_bin.name}, 1 engine, 16K context)…{RST}")
+        cls.url = f"http://127.0.0.1:{port}/v1"
+        print(f"{DIM}starting llm.asm server on {cls.url} ({gpu_bin.name}, 1 engine, 16K context)…{RST}")
         log = open(Path(logdir) / "local-server.log", "w")
         cls.proc = subprocess.Popen([config.PY, "scripts/server.py", "--model", str(config.MODEL), "--tokenizer",
-                                     str(config.TOKENIZER), "--bin", str(gpu_bin), "--port", "8080", "--engines", "1",
-                                     "--ctx", "16384", "--model-name", "tb17"], cwd=config.ROOT, stdout=log,
+                                     str(config.TOKENIZER), "--bin", str(gpu_bin), "--port", str(port), "--engines",
+                                     "1", "--ctx", "16384", "--model-name", "tb17"], cwd=config.ROOT, stdout=log,
                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         for _ in range(120):
             time.sleep(1)
-            ids = cls.up()
+            ids = cls.up(cls.url)
             if ids:
                 return ids[0]
             if cls.proc.poll() is not None:
                 break
         print(f"{RED}local server did not start; see {log.name}{RST}")
         return None
+
+    @classmethod
+    def spec(cls, logdir):
+        mid = cls.ensure(logdir)
+        return f"local:{mid}@{cls.url}" if mid else None
 
     @classmethod
     def stop(cls):
@@ -199,6 +257,13 @@ class LocalServer:
             except subprocess.TimeoutExpired:
                 os.killpg(cls.proc.pid, signal.SIGKILL)
         cls.proc = None
+
+
+def refresh_local(spec, logdir):
+    """A saved local:<model>@<url> spec points at a verified server (started if needed)."""
+    if not spec or not is_local(spec):
+        return spec
+    return LocalServer.spec(logdir) or spec
 
 
 def is_local(spec):
@@ -245,8 +310,7 @@ def pick_model(logdir=None, purpose="main", allow_cli=True, clis=("claude-code",
     if c == "type a model spec":
         return ask("spec (e.g. openrouter:qwen/qwen3-coder, mylab:my-model, local:m@http://host:8080/v1)") or None
     if c.startswith("local llm.asm"):
-        mid = LocalServer.ensure(logdir or config.RUNS)
-        return f"local:{mid}@{LOCAL_URL}" if mid else None
+        return LocalServer.spec(logdir or config.RUNS)
     if "(synced:" in c:
         spec = c.split()[0]
         if spec == "codex:<type":
@@ -749,9 +813,9 @@ class Session:
                 save_prefs(memory=spec, memory_on=True)
                 print(f"  memory on: {spec}")
         elif arg == "local":
-            mid = LocalServer.ensure(self.run.dir)
-            if mid:
-                m.spec, m.on = f"local:{mid}@{LOCAL_URL}", True
+            spec = LocalServer.spec(self.run.dir)
+            if spec:
+                m.spec, m.on = spec, True
                 save_prefs(memory=m.spec, memory_on=True)
                 print(f"  memory on: {m.spec} {DIM}(runs only while it holds the GPU lock){RST}")
         else:
@@ -838,6 +902,8 @@ def main(argv=None):
     mem_on = bool(a.memory) or (p.get("memory_on", False) and not a.no_memory)
     if a.no_memory:
         mem_on = False
+    main_spec = refresh_local(main_spec, config.RUNS)
+    mem_spec = refresh_local(mem_spec, config.RUNS) if mem_on else mem_spec
     save_prefs(main=main_spec)
     s = Session(a, main_spec, mem_spec, mem_on)
     print(f"\n{B}temper chat{RST} · {a.target} · main {main_spec} · memory {mem_spec if s.memory.on else 'off'}"

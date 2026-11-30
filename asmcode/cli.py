@@ -805,9 +805,9 @@ class Code:
             if spec:
                 self.mem_spec, self.mem_on = spec, True
         elif arg == "local":
-            mid = LocalServer.ensure(self.dir)
-            if mid:
-                self.mem_spec, self.mem_on = f"local:{mid}@http://127.0.0.1:8080/v1", True
+            spec = LocalServer.spec(self.dir)
+            if spec:
+                self.mem_spec, self.mem_on = spec, True
         else:
             print(f"  memory {'on: ' + str(self.mem_spec) if self.mem_on else 'off'}  ${self.mem_cost:.3f}  "
                   f"{self.mem_rejected} drafts rejected as ungrounded" + (f"  {RED}{self.mem_err}{RST}" if self.mem_err else "")
@@ -867,6 +867,10 @@ def main(argv=None):
     except ValueError as e:
         print(e)
         return 2
+    # a saved local model points at a verified llm.asm server (never a stale one from another session)
+    s.main = _tchat.refresh_local(s.main, s.dir)
+    if s.mem_on:
+        s.mem_spec = _tchat.refresh_local(s.mem_spec, s.dir)
     if a.print:
         s.turn(a.print)
         s.wait_memory(60)
