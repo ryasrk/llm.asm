@@ -32,6 +32,83 @@ Run options (Harness2 semantics for `--k` / `--mode`):
 | `--budget USD` | limit per proposer call (`claude --max-budget-usd`) |
 | `--max-cost USD` | cap on the summed proposer cost of the whole run |
 
+## Workflow (temper/workflow.py)
+
+Four commands on top of runs. None of them merges or pushes anything.
+
+```bash
+$PY -m temper status                       # all runs + totals; --run ID for one run; --json; --all incl. self-tests
+$PY -m temper promote RUN                  # plan only; add --yes to execute (GPU, ~15-25 min)
+$PY -m temper campaign c.json --dry-run    # allocation plan from the evidence so far; without --dry-run it spends
+$PY -m temper consolidate --target matvec_t2q   # temper/playbooks/<target>.md (LLM if available, else deterministic)
+$PY -m temper.test_workflow                # tests: status on the real runs, bandit, promote plan, playbook checks
+```
+
+**status** reads every run directory and tolerates old runs (no `tree.json`, no `cost_usd`, no
+angles; cost is then summed from the proposals, steps from the candidate ids). Per run: target, date,
+steps, candidates, proposer cost, kept wins with commit and kernel ratios, near-misses still on the
+frontier, an outcome histogram and the branch. Outcomes: `kept` (the commit is still on the run's
+branch), `withdrawn` (kept once, branch deleted since: run 1's L2 artifact), `near`, `explored` (the
+proposer measured its idea, found no gain and restored the generator), `no-win`, `rejected:<gate>`,
+`win-unconfirmed` (failed the 120-prompt gate), `proposer-error`, `skipped`. The summary has total
+cost, cost per kept win, attempts and distinct ideas per target and hit rates (win or near-miss per
+attempt) per proposer spec, flavor and angle. `--run` adds the candidate table, the search tree and
+the lesson files the run wrote.
+
+**promote RUN [--onto REV] [--yes]** is the human-approved path from `temper/<run>` to a local
+`promote/<run>` branch. The plan (no `--yes`) lists the kept commits not yet in REV (default
+`temper-dev`) and checks with `git merge-tree` that they apply. With `--yes`: a fresh worktree of REV
+(`<run>/promote/ws`), `cherry-pick -x` of every kept commit, scope check, then the full judge against
+REV's generator (`Judge.evaluate` + `confirm`: every gate, kernel A/B with replication, end-to-end
+A/B, 120-prompt identity or KL). One deviation from a run's decision: the judge replicates kernel
+*wins* but rejects on a single measurement of a *regression* of any changed kernel; promote measures
+such a regression twice more (fresh processes, 2x rounds) and overturns it only if both clear
+1 - margin and the change otherwise won (correct, replicated kernel win, no end-to-end regression).
+Then it regenerates `shared/kernels_t2.ptx.inc` with the sandboxed generator (it must equal the judged
+one), runs `make inference gpu gpu-kv8 gpu-kv16 gpu-pdl`, `scripts/test_ptx.py` and
+`scripts/regress.py` in that worktree (GPU lock shared), and only if everything passed creates
+`promote/<run>`: the cherry-picked commits plus one commit with the regenerated include and a
+progress-log line in `docs/ROADMAP.md`. It prints the `git merge --ff-only` command for the human.
+All evidence (plan, verdict, gates, ratios, replications, build, test and regress results, earlier
+attempts) goes to `<run>/promotion.json`; the log to `<run>/promote/promote.log`.
+
+**campaign CONFIG.json [--dry-run]** spends one total budget over (target, proposer) arms:
+
+```json
+{"name": "prefill", "targets": ["matmul_t2q_mma3", "matvec_t2q", "attn_prefill_tcq"],
+ "proposers": ["claude-code:opus", "codex"], "max_cost": 30, "per_run_max_cost": 6, "budget": 2,
+ "k": 2, "steps": 1, "mode": "parallel", "max_parallel": 3,
+ "bandit": {"gamma": 0.95, "prior": [0.5, 0.5], "min_rate": 0.12, "exhaust_rounds": 2, "seed": 0}}
+```
+
+Each round runs one `temper run` (subprocess, `--max-cost` = the per-run cap or what is left) on the
+arm picked by Thompson sampling on hits per dollar; the evidence (`status` over every run, so history
+counts) is re-read after each round. Reward per attempt: kept win 1, near-miss up to 0.5 in proportion
+to how close it came to the margin (x1.016 -> 0.4, x1.005 -> 0.125), otherwise 0. The posterior is
+Beta(Jeffreys prior + discounted hits / misses), discount 0.95 per attempt so an arm can dry up. An
+arm is *exhausted* (never picked) when its last `exhaust_rounds` runs had no win or near-miss and the
+90% upper credible hit rate is below `min_rate`; the campaign stops when the budget is spent or every
+arm is exhausted. On today's evidence `matvec_t2q` (26 attempts, last near-miss x1.005 three runs ago)
+is exhausted (upper bound 0.105) and `matmul_t2q_mma3` is not (0.219); an untried target gets
+most of the first rounds. Until `temper run` accepts `--proposer`, every spec falls back to Claude
+Code (the campaign says so in its output and in `campaign.json`). Output:
+`~/LLM/temper-runs/campaign-<time>-<name>/campaign.json` (every decision with its reason and the arm
+statistics it was based on), `summary.md`, `round<N>.log`.
+
+**consolidate [--target K] [--spec S] [--no-llm]** is sleep-time compute for the lesson library: it
+turns the per-attempt lesson files of a target (plus related ones of the same kernel family) into a
+compact playbook `temper/playbooks/<target>.md` with four sections: what worked (with numbers), what is
+exhausted and why (by technique family), open directions, measurement pitfalls. Every bullet cites
+lesson files. An LLM writes it when one is available (`providers.complete(spec, ...)`, else
+`claude -p --max-budget-usd` with `--max-usd`, default $0.50); the draft is **validated**: every number
+in it must occur in the source lessons (citations, identifiers like `sm_120` / `ld.shared.v4` and list
+markers are not numbers) and every cited file must exist. A failing draft gets one repair round with the
+problems listed; if it still fails, the deterministic summary (which only quotes lesson evidence) is
+written instead. `proposer.render()` puts the playbook in front of the raw lesson summary (which stays,
+as the evidence and for lessons newer than the playbook). First use (`matvec_t2q`, Claude Sonnet): the first
+invocation's draft was rejected for citing a lesson file that does not exist ($0.17, deterministic
+fallback written; the repair round was added after that), the second invocation's draft passed ($0.13).
+
 ## Implementation (temper/)
 
 | file | role |
@@ -47,6 +124,9 @@ Run options (Harness2 semantics for `--k` / `--mode`):
 | `lessons.py` + `lessons/` | evidence library (seeded from this repo's manual kernel history), pruning |
 | `knowledge/sm120.md` | architecture pack given to every proposer |
 | `replays.py` | self-test: a known win and negative cases the judge must decide correctly, plus the parallel scenario |
+| `workflow.py` | `status`, `promote`, `campaign` (bandit allocator), `consolidate` (playbooks) |
+| `test_workflow.py` | tests for workflow.py (no GPU, no LLM spend) |
+| `playbooks/` | consolidated per-target playbooks, included in proposer prompts |
 | `searchtest.py` | self-test cases `search-logic` (no GPU) and `parallel-frontier` (replay proposers in parallel) |
 
 Gates in order (cheapest first): scope, generate (sandbox), static (same entries and parameter
