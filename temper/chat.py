@@ -1,62 +1,109 @@
-"""temper chat: an interactive, human-steered kernel agent with Temper's hard gates.
+"""temper chat: an interactive, human-steered kernel agent with Temper's hard gates, on any model.
 
-    python -m temper chat --target matmul_t2q_mma3 [--model opus] [--max-cost 10]
+    python -m temper chat [--target matmul_t2q_mma3] [--model SPEC] [--memory SPEC | --no-memory]
 
-You talk to a Claude Code agent that works on a sandboxed worktree of the repo (bwrap: it can write
-only that worktree; the GPU lock is shared with everything else). It starts with Temper's proposer
-brief: the rules, the sm_120 architecture pack, the lessons of every earlier attempt on the target
-and the current timing. You watch its tool calls live and steer it between turns (Ctrl-C stops a
-turn; the conversation continues).
+MAIN MODEL (the agent): any OpenAI-compatible chat model with tool calling, Anthropic, a custom
+endpoint you add with /provider, the local llm.asm server, or Claude Code (claude-code:opus).
+API models work through Temper's own sandboxed tools (read_file, grep, edit_generator,
+restore_generator, run_unit_tests, run_bench, write_notes: bwrap, no network, only the worktree is
+writable, the generator is the only editable file). Claude Code runs headless in the same bwrap
+sandbox with its own tools.
 
-Design choices (docs/research/2026-11-landscape.md): an agent never declares its own win
-(KernelBench-Verified, AutoKernel: a fixed harness judges); a knowledge pack is in the prompt
-(PTXBench); a human decides what is kept (Baidu's FlashInfer harness). So:
+MEMORY MODEL (optional, async): a second model that keeps a running session memory
+(temper-runs/<session>/memory.md: goal, current change, experiments with numbers, dead ends, next
+steps) in a background thread after every turn and every /judge. When the main model's context
+grows past the limit, older turns are replaced by that memory (context compaction), and the memory
+carries over when you switch the main model. The local llm.asm model can do it (/memory local
+starts scripts/server.py); its calls take the GPU lock, so they never run during a benchmark.
 
-  /judge    the full Temper judge on the agent's current generator: scope, sandboxed generate,
-            static, resources, unit + secret hidden-shape tests, greedy, KL / identity, kernel A/B
-            with replication, end-to-end A/B; a win also gets the 120-prompt confirmation
-  /keep     commit the last judged win to this session's branch (promote it later:
-            `temper promote <session>`); the judge's base moves to it
-  /diff     the agent's change to the generator        /reset   restore the generator
-  /cost     session spend      /status   GPU and session      /help   /quit
+The agent never judges itself (docs/research: KernelBench-Verified, AutoKernel): /judge runs every
+Temper gate and the verdict goes back to the agent; only the human can /keep.
 
-The session is a normal Temper run (temper-runs/<id>, branch temper/<id>): it appears in
-`temper status` and the TUI, judged candidates become lessons, kept wins promote like any other.
+Commands
+  /model [SPEC]        pick or show the main model      /provider   add / key / remove / list providers
+  /memory [on|off|model|local|show]                     /judge  /keep  /diff  /reset  /cost  /status
+  /help  /quit         Ctrl-C stops the agent's current turn (the conversation continues)
+
+Model specs: openai:gpt-5, openrouter:vendor/model, deepseek:deepseek-chat, anthropic:<model>,
+<custom-name>:<model>, local:<model>@http://127.0.0.1:8080/v1, claude-code:opus. Choices and
+providers are remembered in ~/.config/temper/ (keys: providers.json, mode 0600, never logged).
 """
 import argparse
+import getpass
 import json
 import os
+import re
 import readline  # noqa: F401  (line editing + history for input())
 import shutil
 import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
+import urllib.request
 from pathlib import Path
 
-from . import config, tree
+from . import agent, config, providers, tree
 from .config import Settings
 from .loop import Run
 from .proposer import ClaudeProposer, render, sandbox
-from .util import gpu_temp, job_lock, sh
+from .util import gpu_lock, gpu_temp, job_lock, sh
 
 B, DIM, RED, GRN, YEL, CYA, MAG, RST = (("\033[1m", "\033[2m", "\033[31m", "\033[32m", "\033[33m", "\033[36m",
                                          "\033[35m", "\033[0m") if sys.stdout.isatty() else ("",) * 8)
+PREFS = Path(os.environ.get("TEMPER_CHAT_PREFS", Path.home() / ".config/temper/chat.json"))
+LOCAL_URL = "http://127.0.0.1:8080/v1"
+CONTEXT_CHARS = int(os.environ.get("TEMPER_CHAT_CONTEXT_CHARS", 240_000))   # ~60k tokens, then compact
+MAX_STEPS = 40                                                               # model calls per human turn
 
 INTERACTIVE = """INTERACTIVE SESSION. A human kernel engineer is steering you in a chat. Differences from the
 brief below:
 - Work in short, visible steps. After each experiment report in 2-5 lines: what you changed, the
-  numbers, and what you suggest next. Then stop and wait for the human, unless they told you to
-  keep going.
+  numbers, and what you suggest next. Then stop (answer without calling a tool) and wait for the
+  human, unless they told you to keep going.
 - The human may suggest ideas or constraints; follow them, say so if the evidence disagrees.
-- You do NOT run the Temper judge; the human runs /judge. Your own unit tests and A/B benchmarks
-  are for exploring. When you believe a change is ready, write TEMPER_NOTES.md (format in the
+- You do NOT run the Temper judge; the human runs /judge and you will see its verdict. Your own unit
+  tests and A/B benchmarks are for exploring. When a change is ready, write the notes (format in the
   brief) and say "ready for /judge".
-- Never start GPU work in the background, never leave the GPU lock held, never edit other files.
+- Never start GPU work in the background, never edit other files.
 - The working directory persists across turns; the generator stays as you left it.
 
 """
+
+API_SYSTEM = agent.SYSTEM.replace(
+    "and call finish()\nwhen you have written the notes.",
+    "and end your turn\n(answer without a tool call) to hand back to the human.") + """
+This is an interactive session: when you answer without calling a tool, your turn ends and the human
+replies. Keep the human informed with short reports."""
+API_TOOLS = [t for t in agent.TOOLS if t["name"] != "finish"]
+
+MEMORY_SYSTEM = """You maintain the working memory of an interactive GPU-kernel optimization session (a human
+steering an agent that edits a PTX generator, runs unit tests and A/B benchmarks; a strict judge
+decides wins). Rewrite the memory to include the new events. Keep it under 400 words, markdown, these
+sections exactly:
+## Goal and constraints
+## Current change (what the generator holds now, unit-test state)
+## Experiments (each: idea -> numbers -> verdict; keep every number exactly as reported)
+## Dead ends (and why)
+## Next steps
+Facts only from the events and the old memory. Never invent experiments, results or numbers: if a
+section has nothing in the events, write "none yet". Output only the memory."""
+
+NUM = re.compile(r"(?<![\w.])\d+(?:\.\d+)?")
+
+
+def ungrounded_numbers(text, sources):
+    """Numbers in `text` that occur in none of `sources` (section counters and list markers aside)."""
+    src = " ".join(sources)
+    have = set(NUM.findall(src))
+    bad = []
+    for ln in text.splitlines():
+        body = re.sub(r"^\s*(?:(?:#+|\d+[.)]|[-*])\s*)+", "", ln)   # headings and list markers, nested
+        for n in NUM.findall(body):
+            if n not in have and n not in bad:
+                bad.append(n)
+    return bad
 
 
 def short(s, n=160):
@@ -64,59 +111,364 @@ def short(s, n=160):
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
-class Session:
-    def __init__(self, a):
-        self.a = a
-        self.target = a.target
-        self.model = a.model
-        print(f"{DIM}starting session (FP32 reference build, current timing of {a.target})…{RST}", flush=True)
-        self.run = Run(f"chat-{a.target}", Settings(), base_rev=a.base_rev)
-        self.ws = tree.add(self.run.dir / "chat-ws", self.run.head())
-        self.sid = None
-        self.cost = 0.0
-        self.n = 0
-        self.last = None          # last verdict
-        self.started = time.time()
-        with job_lock(f"temper chat {self.run.id}: base timing"):
-            self.base_line = self.run.base_line(a.target)
-        self.history = []
-        self.claude = ClaudeProposer(model=a.model, secret_dirs=[self.run.dir / "secret"])
-        self.run.log(f"chat session, model claude-code:{a.model}, target {a.target}")
+def prefs():
+    try:
+        return json.loads(PREFS.read_text())
+    except (OSError, ValueError):
+        return {}
 
-    # ---------------------------------------------------------------- agent turn
-    def brief(self):
-        task = {"target": self.target, "flavor": "invariant", "base_line": self.base_line,
-                "tol": self.run.s.tol_rel.get(self.target, 1e-5), "base_ref": self.run.head(),
-                "history": "\n".join(self.history) or "(none)"}
-        text = render(task)
-        # the fixed flavor line does not apply: the human chooses the direction
-        text = text.replace(f"Try a GENERAL optimization", "Any technique is allowed; for example a GENERAL optimization", 1)
-        return INTERACTIVE + text
 
-    def turn(self, msg):
-        left = self.a.max_cost - self.cost
-        if left < 0.25:
-            print(f"{RED}session budget spent (${self.cost:.2f} of ${self.a.max_cost:.2f}); raise --max-cost{RST}")
+def save_prefs(**kw):
+    p = prefs()
+    p.update(kw)
+    PREFS.parent.mkdir(parents=True, exist_ok=True)
+    PREFS.write_text(json.dumps(p, indent=1))
+
+
+def ask(prompt, default=None, secret=False):
+    d = f" [{default}]" if default not in (None, "") else ""
+    try:
+        v = getpass.getpass(f"  {prompt}{d}: ") if secret else input(f"  {prompt}{d}: ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    v = v.strip()
+    return v if v else (default if default is not None else "")
+
+
+def choose(title, items, allow_text=False):
+    """Numbered menu; returns the chosen item, typed text (allow_text) or None."""
+    if not items and not allow_text:
+        return None
+    print(f"  {B}{title}{RST}")
+    for i, it in enumerate(items, 1):
+        print(f"   {i:3d}. {it}")
+    v = ask("number" + (" or text" if allow_text else ""), "")
+    if v is None or v == "":
+        return None
+    if v.isdigit() and 1 <= int(v) <= len(items):
+        return items[int(v) - 1]
+    return v if allow_text else None
+
+
+# ---------------------------------------------------------------- local llm.asm server
+
+class LocalServer:
+    proc = None
+
+    @staticmethod
+    def up():
+        try:
+            return providers.list_models("local", LOCAL_URL, timeout=3)
+        except Exception:  # noqa: BLE001
+            return None
+
+    @classmethod
+    def ensure(cls, logdir):
+        ids = cls.up()
+        if ids:
+            return ids[0]
+        # int8 KV cache: the 16K context (the agent brief alone is ~9K tokens) fits in ~1 GB of VRAM
+        gpu_bin = next((b for d in (config.ROOT, config.HOME / "LLM/llm.asm") for b in
+                        (d / "build/asm-llm-gpu-kv8", d / "build/asm-llm-gpu") if b.exists()), None)
+        if not gpu_bin or not config.MODEL.exists():
+            print(f"{RED}no GPU build or model for the local server ({config.MODEL}){RST}")
+            return None
+        print(f"{DIM}starting llm.asm server on {LOCAL_URL} ({gpu_bin.name}, 1 engine, 16K context)…{RST}")
+        log = open(Path(logdir) / "local-server.log", "w")
+        cls.proc = subprocess.Popen([config.PY, "scripts/server.py", "--model", str(config.MODEL), "--tokenizer",
+                                     str(config.TOKENIZER), "--bin", str(gpu_bin), "--port", "8080", "--engines", "1",
+                                     "--ctx", "16384", "--model-name", "tb17"], cwd=config.ROOT, stdout=log,
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(120):
+            time.sleep(1)
+            ids = cls.up()
+            if ids:
+                return ids[0]
+            if cls.proc.poll() is not None:
+                break
+        print(f"{RED}local server did not start; see {log.name}{RST}")
+        return None
+
+    @classmethod
+    def stop(cls):
+        if cls.proc and cls.proc.poll() is None:
+            os.killpg(cls.proc.pid, signal.SIGTERM)
+            try:
+                cls.proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                os.killpg(cls.proc.pid, signal.SIGKILL)
+        cls.proc = None
+
+
+def is_local(spec):
+    try:
+        sp = providers.parse(spec)
+    except ValueError:
+        return False
+    return sp.provider == "local" and (sp.base_url or "").startswith(("http://127.0.0.1", "http://localhost"))
+
+
+# ---------------------------------------------------------------- model / provider menus
+
+def pick_model(logdir=None, purpose="main", allow_cli=True):
+    """Interactive model choice -> spec string or None."""
+    usable = providers.usable_providers()
+    opts = [f"{p}  (fetch its model list)" for p in usable]
+    opts.append("local llm.asm model (starts scripts/server.py on the GPU if needed)")
+    if allow_cli and shutil.which("claude"):
+        opts += ["claude-code:opus", "claude-code:sonnet"]
+    opts += ["type a model spec", "add a provider first (/provider)"]
+    if not usable:
+        print(f"  {YEL}no API provider configured yet: add one (custom OpenAI-compatible URL + key) or set a key{RST}")
+    c = choose(f"{purpose} model", opts)
+    if c is None:
+        return None
+    if c.startswith("add a provider"):
+        provider_menu()
+        return pick_model(logdir, purpose, allow_cli)
+    if c == "type a model spec":
+        return ask("spec (e.g. openrouter:qwen/qwen3-coder, mylab:my-model, local:m@http://host:8080/v1)") or None
+    if c.startswith("local llm.asm"):
+        mid = LocalServer.ensure(logdir or config.RUNS)
+        return f"local:{mid}@{LOCAL_URL}" if mid else None
+    if c.startswith("claude-code:"):
+        return c
+    prov = c.split()[0]
+    try:
+        ids = providers.list_models(prov)
+    except Exception as e:  # noqa: BLE001
+        print(f"  {RED}cannot list models: {short(providers.redact(e), 200)}{RST}")
+        m = ask(f"model name for {prov}")
+        return f"{prov}:{m}" if m else None
+    if len(ids) > 30:
+        f = ask(f"{len(ids)} models; filter (substring, empty = all)", "")
+        if f:
+            ids = [i for i in ids if f.lower() in i.lower()]
+    m = choose(f"{prov} models", ids[:200], allow_text=True)
+    return f"{prov}:{m}" if m else None
+
+
+def provider_menu():
+    c = choose("providers", ["add a custom OpenAI-compatible provider (base URL + API key)",
+                             "set the API key of a built-in provider", "remove a custom provider", "list providers"])
+    if c is None:
+        return
+    if c.startswith("add"):
+        name = ask("name (used as <name>:<model>)")
+        url = ask("base URL (e.g. https://api.example.com/v1)")
+        key = ask("API key (hidden; empty if none)", secret=True)
+        if not name or not url:
             return
-        budget = min(self.a.turn_budget, left)
-        prompt = msg if self.sid else self.brief() + "\n\nHUMAN: " + msg
-        cmd = sandbox(self.ws, ClaudeProposer.STATE, [self.run.dir / "secret"]) + [
+        try:
+            providers.add_custom(name, url, key or "")
+        except ValueError as e:
+            print(f"  {RED}{e}{RST}")
+            return
+        try:
+            ids = providers.list_models(name.strip().lower())
+            print(f"  {GRN}added {name}: {len(ids)} models{RST} {DIM}{', '.join(ids[:8])}{'…' if len(ids) > 8 else ''}{RST}")
+        except Exception as e:  # noqa: BLE001
+            print(f"  {YEL}added {name}, but listing models failed: {short(providers.redact(e), 200)}{RST}")
+    elif c.startswith("set"):
+        builtin = [p for p, v in providers.PROVIDERS.items() if p != "local" and not v[2].startswith("TEMPER_CUSTOM_")]
+        p = choose("provider", builtin)
+        if p:
+            key = ask(f"{p} API key (hidden)", secret=True)
+            if key:
+                providers.set_key(p, key)
+                print(f"  {GRN}key saved for {p}{RST}")
+    elif c.startswith("remove"):
+        custom = list(providers.registry()["custom"])
+        p = choose("custom provider", custom)
+        if p and providers.remove_custom(p):
+            print(f"  removed {p}")
+    else:
+        reg = providers.registry()
+        for p, (proto, base, env) in providers.PROVIDERS.items():
+            if p == "local":
+                continue
+            has = bool(os.environ.get(env, "").strip())
+            tag = "custom" if env.startswith("TEMPER_CUSTOM_") else "built-in"
+            print(f"   {GRN + 'ready' if has or tag == 'custom' else DIM + 'no key'}{RST}  {p:12s} {tag:8s} {DIM}{base}{RST}")
+        print(f"   {DIM}keys stored in {providers.REGISTRY} ({len(reg['keys'])} built-in, {len(reg['custom'])} custom){RST}")
+
+
+# ---------------------------------------------------------------- printing (shared by both brains)
+
+class Out:
+    def __init__(self, session):
+        self.s = session
+
+    def text(self, t):
+        if t.strip():
+            print(f"{CYA}agent{RST} " + textwrap.indent(t.strip(), "      ").lstrip())
+            self.s.event(f"AGENT: {short(t, 1200)}")
+
+    def tool(self, name, what):
+        print(f"  {MAG}⏵ {name}{RST} {DIM}{short(what, 150)}{RST}")
+        self.s.event(f"TOOL {name}: {short(what, 300)}")
+
+    def result(self, body, err=False):
+        lines = [ln for ln in str(body or "").splitlines() if ln.strip()]
+        mark = f"{RED}✗{RST}" if err else f"{GRN}↳{RST}"
+        tail = lines[-2:] if lines else ["(no output)"]
+        print(f"    {mark} {DIM}{short(' / '.join(tail), 150)}" + (f"  [{len(lines)} lines]" if len(lines) > 2 else "") + RST)
+        self.s.event(f"RESULT{' (error)' if err else ''}: {short(' / '.join(lines[-6:]), 600)}")
+
+    def footer(self, cost, steps, secs):
+        s = self.s
+        print(f"{DIM}  turn ${cost:.2f} · session ${s.cost:.2f} of ${s.a.max_cost:.2f} · {steps} steps · {secs:.0f} s"
+              + ("" if s.priced else " · cost unknown for this model") + RST)
+
+
+# ---------------------------------------------------------------- brains
+
+class ApiBrain:
+    """Any providers.complete() model, with Temper's sandboxed tools; conversation kept here."""
+
+    def __init__(self, spec, s, messages=None):
+        self.spec, self.sp, self.s = spec, providers.parse(spec), s
+        self.messages = messages or []
+        self.tools = agent.Workspace(s.ws, s.task(), [s.run.dir / "secret"])
+        self.tools.start_text = s.base_gen
+
+    def rebase(self):
+        self.tools.task = self.s.task()
+        self.tools.start_text = self.s.base_gen
+
+    def size(self):
+        return len(json.dumps(self.messages, default=str))
+
+    def compact(self):
+        if self.size() <= CONTEXT_CHARS or len(self.messages) < 6:
+            return
+        mem = self.s.memory.wait_text(90)
+        keep, acc, cut = CONTEXT_CHARS // 3, 0, len(self.messages)
+        for i in range(len(self.messages) - 1, 0, -1):
+            acc += len(json.dumps(self.messages[i], default=str))
+            if acc > keep:
+                break
+            if self.messages[i].get("human"):
+                cut = i
+        if cut >= len(self.messages) - 1:
+            return
+        note = mem or "(memory model off: older turns were dropped without a summary)"
+        head = {"role": "user", "human": True, "content": self.s.brief() + "\n\n[SESSION MEMORY: older turns of this "
+                "conversation were compacted into this summary]\n" + note}
+        before = self.size()
+        self.messages = [head, {"role": "assistant", "content": "Understood; continuing from the session memory."}] \
+            + self.messages[cut:]
+        print(f"{DIM}  context compacted: {before // 1000}k -> {self.size() // 1000}k chars "
+              f"({'with' if mem else 'without'} session memory){RST}")
+
+    def turn(self, msg, budget):
+        out = self.s.out
+        first = not self.messages
+        self.messages.append({"role": "user", "human": True,
+                              "content": (self.s.brief() + "\n\nHUMAN: " + msg) if first else msg})
+        spent, steps, t0 = 0.0, 0, time.time()
+        try:
+            while steps < MAX_STEPS:
+                self.compact()
+                r = providers.complete(self.sp, API_SYSTEM, self.messages, tools=API_TOOLS,
+                                       max_tokens=config.AGENT_MAX_TOKENS)
+                steps += 1
+                spent += r.cost_usd
+                self.s.cost += r.cost_usd
+                m = {"role": "assistant", "content": r.text, "tool_calls": r.tool_calls}
+                if self.sp.provider == "anthropic" and r.raw.get("content"):
+                    m["provider_content"] = r.raw["content"]
+                self.messages.append(m)
+                out.text(r.text)
+                if not r.tool_calls:
+                    break
+                for c in r.tool_calls:
+                    a = c.arguments
+                    what = a.get("path") or a.get("pattern") or a.get("kernel") or (
+                        f"-{len(str(a.get('old', '')).splitlines())} +{len(str(a.get('new', '')).splitlines())} lines"
+                        if c.name == "edit_generator" else "")
+                    out.tool(c.name, what)
+                    res, err = self.tools.call(c.name, a)
+                    out.result(res, err)
+                    self.messages.append({"role": "tool", "tool_call_id": c.id, "content": res, "is_error": err})
+                if spent >= budget:
+                    print(f"{YEL}  turn budget ${budget:.2f} reached; tell it to continue if you want{RST}")
+                    break
+            else:
+                print(f"{YEL}  {MAX_STEPS} steps in one turn; tell it to continue if you want{RST}")
+        except KeyboardInterrupt:
+            self._close_open_calls("interrupted by the human")
+            print(f"\n{YEL}turn stopped (the conversation continues){RST}")
+        except providers.ProviderError as e:
+            self._close_open_calls("API error")
+            print(f"{RED}  API error: {short(e, 400)}{RST}")
+        out.footer(spent, steps, time.time() - t0)
+
+    def _close_open_calls(self, why):
+        """Every tool call of the last assistant message needs a result, or the next request fails."""
+        for i in range(len(self.messages) - 1, -1, -1):
+            m = self.messages[i]
+            if m["role"] == "assistant":
+                done = {x.get("tool_call_id") for x in self.messages[i + 1:] if x["role"] == "tool"}
+                for c in m.get("tool_calls") or []:
+                    if c.id not in done:
+                        self.messages.append({"role": "tool", "tool_call_id": c.id, "content": f"({why})", "is_error": True})
+                return
+
+
+class ClaudeBrain:
+    """Claude Code headless in the bwrap sandbox; the CLI keeps the conversation (--resume)."""
+
+    def __init__(self, spec, s):
+        self.spec, self.s = spec, s
+        self.model = spec.split(":", 1)[1] if ":" in spec else "opus"
+        self.sid = None
+
+    def rebase(self):
+        pass
+
+    def turn(self, msg, budget):
+        s, out = self.s, self.s.out
+        prompt = msg if self.sid else s.brief() + (("\n\n[SESSION MEMORY]\n" + s.memory.text) if s.memory.text else "") \
+            + "\n\nHUMAN: " + msg
+        cmd = sandbox(s.ws, ClaudeProposer.STATE, [s.run.dir / "secret"]) + [
             "claude", "-p", prompt, "--permission-mode", "bypassPermissions", "--model", self.model,
             "--max-budget-usd", f"{budget:.2f}", "--output-format", "stream-json", "--verbose"]
         if self.sid:
             cmd += ["--resume", self.sid]
-        log = open(self.run.dir / "chat-transcript.jsonl", "a")
-        log.write(json.dumps({"human": msg, "t": time.time()}) + "\n")
+        t0, turn_cost, steps = time.time(), 0.0, 0
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
                              start_new_session=True)
         try:
             for line in p.stdout:
-                log.write(line)
                 try:
                     ev = json.loads(line)
                 except ValueError:
                     continue
-                self.show(ev)
+                t = ev.get("type")
+                if ev.get("session_id"):
+                    self.sid = ev["session_id"]
+                if t == "assistant":
+                    for c in ev.get("message", {}).get("content", []):
+                        if c.get("type") == "text":
+                            out.text(c.get("text", ""))
+                        elif c.get("type") == "tool_use":
+                            i = c.get("input", {})
+                            what = i.get("command") or i.get("file_path") or i.get("pattern") or i.get("description") or i
+                            out.tool(c.get("name"), what)
+                elif t == "user":
+                    for c in ev.get("message", {}).get("content", []):
+                        if isinstance(c, dict) and c.get("type") == "tool_result":
+                            body = c.get("content")
+                            if isinstance(body, list):
+                                body = " ".join(x.get("text", "") for x in body if isinstance(x, dict))
+                            out.result(body, c.get("is_error"))
+                elif t == "result":
+                    turn_cost = float(ev.get("total_cost_usd") or 0.0)
+                    steps = ev.get("num_turns", 0)
+                    if ev.get("is_error"):
+                        print(f"{RED}  {short(ev.get('result') or ev.get('subtype'), 300)}{RST}")
             p.wait()
         except KeyboardInterrupt:
             os.killpg(p.pid, signal.SIGINT)
@@ -125,52 +477,160 @@ class Session:
             except subprocess.TimeoutExpired:
                 os.killpg(p.pid, signal.SIGKILL)
             print(f"\n{YEL}turn stopped (the conversation continues){RST}")
-        finally:
-            log.close()
         if p.returncode not in (0, None, -2) and not self.sid:
             print(f"{RED}claude exited {p.returncode}: {short(p.stderr.read(), 400)}{RST}")
+        s.cost += turn_cost
+        out.footer(turn_cost, steps, time.time() - t0)
 
-    def show(self, ev):
-        t = ev.get("type")
-        if t == "system" and ev.get("session_id"):
-            self.sid = ev["session_id"]
-        elif t == "assistant":
-            for c in ev.get("message", {}).get("content", []):
-                if c.get("type") == "text" and c.get("text", "").strip():
-                    print(f"{CYA}agent{RST} " + textwrap.indent(c["text"].strip(), "      ").lstrip())
-                elif c.get("type") == "tool_use":
-                    i = c.get("input", {})
-                    name = c.get("name")
-                    what = i.get("command") or i.get("file_path") or i.get("pattern") or i.get("description") or i
-                    if name in ("Edit", "MultiEdit"):
-                        what = f"{i.get('file_path', '')}  (-{len(str(i.get('old_string', '')).splitlines())} "
-                        what += f"+{len(str(i.get('new_string', '')).splitlines())} lines)"
-                    print(f"  {MAG}⏵ {name}{RST} {DIM}{short(what, 150)}{RST}")
-        elif t == "user":
-            for c in ev.get("message", {}).get("content", []):
-                if isinstance(c, dict) and c.get("type") == "tool_result":
-                    body = c.get("content")
-                    if isinstance(body, list):
-                        body = " ".join(x.get("text", "") for x in body if isinstance(x, dict))
-                    lines = [ln for ln in str(body or "").splitlines() if ln.strip()]
-                    mark = f"{RED}✗{RST}" if c.get("is_error") else f"{GRN}↳{RST}"
-                    tail = lines[-2:] if lines else ["(no output)"]
-                    print(f"    {mark} {DIM}{short(' / '.join(tail), 150)}"
-                          + (f"  [{len(lines)} lines]" if len(lines) > 2 else "") + RST)
-        elif t == "result":
-            if ev.get("session_id"):
-                self.sid = ev["session_id"]
-            c = float(ev.get("total_cost_usd") or 0.0)
-            self.cost += c
-            print(f"{DIM}  turn ${c:.2f} · session ${self.cost:.2f} of ${self.a.max_cost:.2f} · "
-                  f"{ev.get('num_turns', '?')} steps · {ev.get('duration_ms', 0) / 1000:.0f} s{RST}")
-            if ev.get("is_error"):
-                print(f"{RED}  {short(ev.get('result') or ev.get('subtype'), 300)}{RST}")
 
-    # ---------------------------------------------------------------- commands
-    def gen_text(self):
-        return (self.ws / config.GEN).read_text()
+def make_brain(spec, s, old=None):
+    sp = providers.parse(spec)
+    if sp.kind == "cli":
+        if sp.provider != "claude-code":
+            raise ValueError("of the CLI agents only claude-code works in chat; use an API model for others")
+        return ClaudeBrain(spec, s)
+    msgs = old.messages if isinstance(old, ApiBrain) else None
+    b = ApiBrain(spec, s, msgs)
+    if old is not None and msgs is None and s.memory.text:
+        b.messages = [{"role": "user", "human": True, "content": s.brief() + "\n\n[SESSION MEMORY: the session "
+                       "continues with you as the new model]\n" + s.memory.text},
+                      {"role": "assistant", "content": "Understood; continuing from the session memory."}]
+    return b
 
+
+# ---------------------------------------------------------------- memory model
+
+class Memory:
+    def __init__(self, s, spec, on):
+        self.s, self.spec, self.on = s, spec, bool(on and spec)
+        self.path = s.run.dir / "memory.md"
+        self.text = ""
+        self.pending = []
+        self.lock = threading.Lock()
+        self.thread = None
+        self.cost = 0.0
+        self.updates = 0
+        self.rejected = 0
+        self.error = None
+
+    def feed(self, events):
+        if not self.on or not events:
+            return
+        with self.lock:
+            self.pending.extend(events)
+            if self.thread and self.thread.is_alive():
+                return
+            self.thread = threading.Thread(target=self._work, daemon=True)
+            self.thread.start()
+
+    def _work(self):
+        while True:
+            with self.lock:
+                ev, self.pending = self.pending, []
+            if not ev:
+                return
+            try:
+                self._update(ev)
+            except Exception as e:  # noqa: BLE001 - never disturb the chat
+                self.error = short(providers.redact(e), 200)
+
+    def _update(self, events):
+        user = (f"OLD MEMORY:\n{self.text or '(empty)'}\n\nNEW EVENTS (oldest first):\n"
+                + "\n".join(events)[-24000:])
+        kw = {}
+        if is_local(self.spec):
+            kw["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        call = lambda: providers.complete(self.spec, MEMORY_SYSTEM, [{"role": "user", "content": user}],  # noqa: E731
+                                          max_tokens=1200, temperature=0.2, **kw)
+        if is_local(self.spec):
+            with gpu_lock():   # the local model uses the GPU: never during a benchmark or test
+                r = call()
+        else:
+            r = call()
+        txt = re.sub(r"<think>.*?</think>", "", r.text or "", flags=re.S).strip()
+        bad = ungrounded_numbers(txt, [self.text, *events]) if txt else ["(empty)"]
+        if bad:
+            # grounding check (like `temper consolidate`): a memory with invented numbers is worse than
+            # none. Keep the old memory and append the raw events instead.
+            self.rejected += 1
+            self.error = f"update rejected: numbers not in the session ({', '.join(bad[:6])}); kept a plain event log"
+            log = "\n".join(f"- {short(e, 240)}" for e in events[-12:])
+            txt = (self.text.split("\n## Recent events (unsummarized)")[0].rstrip() + "\n\n" if self.text else "") \
+                + "## Recent events (unsummarized)\n" + log
+        else:
+            self.error = None
+        self.text = txt
+        self.path.write_text(txt + "\n")
+        self.updates += 1
+        self.cost += r.cost_usd
+        self.s.cost += r.cost_usd
+
+    def wait_text(self, timeout=60):
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout)
+        return self.text
+
+
+# ---------------------------------------------------------------- session
+
+class Session:
+    def __init__(self, a, main_spec, mem_spec, mem_on):
+        self.a, self.target = a, a.target
+        print(f"{DIM}starting session (FP32 reference build, current timing of {a.target})…{RST}", flush=True)
+        self.run = Run(f"chat-{a.target}", Settings(), base_rev=a.base_rev)
+        self.ws = tree.add(self.run.dir / "chat-ws", self.run.head())
+        self.base_gen = (self.ws / config.GEN).read_text()
+        self.cost, self.n, self.last, self.pending = 0.0, 0, None, None
+        self.started = time.time()
+        self.history, self._events = [], []
+        self.out = Out(self)
+        with job_lock(f"temper chat {self.run.id}: base timing"):
+            self.base_line = self.run.base_line(a.target)
+        self.memory = Memory(self, mem_spec, mem_on)
+        self.set_main(main_spec)
+        self.run.log(f"chat session, main {main_spec}, memory {mem_spec if self.memory.on else 'off'}")
+
+    # -- model
+    def set_main(self, spec, old=None):
+        self.brain = make_brain(spec, self, old)
+        self.main = spec
+        try:
+            self.priced = providers.parse(spec).kind == "cli" or providers.price(spec) is not None
+        except ValueError:
+            self.priced = False
+
+    def task(self):
+        return {"target": self.target, "flavor": "invariant", "base_line": self.base_line,
+                "tol": self.run.s.tol_rel.get(self.target, 1e-5), "base_ref": self.run.head(),
+                "history": "\n".join(self.history) or "(none)"}
+
+    def brief(self):
+        text = render(self.task())
+        text = text.replace("Try a GENERAL optimization", "Any technique is allowed; for example a GENERAL optimization", 1)
+        return INTERACTIVE + text
+
+    def event(self, line):
+        self._events.append(line)
+
+    def flush_memory(self):
+        ev, self._events = self._events, []
+        self.memory.feed(ev)
+
+    # -- agent turn
+    def turn(self, msg):
+        left = self.a.max_cost - self.cost
+        if left < 0.05 and self.priced:
+            print(f"{RED}session budget spent (${self.cost:.2f} of ${self.a.max_cost:.2f}); raise --max-cost{RST}")
+            return
+        if self.pending:
+            msg, self.pending = self.pending + "\n\n" + msg, None
+        self.event(f"HUMAN: {short(msg, 1200)}")
+        with open(self.run.dir / "chat-transcript.jsonl", "a") as f:
+            f.write(json.dumps({"t": time.time(), "human": msg, "main": self.main}) + "\n")
+        self.brain.turn(msg, min(self.a.turn_budget, max(left, 0.05)))
+        self.flush_memory()
+
+    # -- commands
     def diff(self):
         return sh(["git", "diff", "--", config.GEN], cwd=self.ws, check=False).stdout
 
@@ -183,22 +643,21 @@ class Session:
         head = self.run.head()
         notes_f = self.ws / config.NOTES
         prop = {"notes": notes_f.read_text() if notes_f.exists() else "", "cost_usd": 0.0,
-                "provider": "claude-code", "model": self.model, "spec": f"claude-code:{self.model} (chat)"}
+                "provider": "chat", "model": self.main, "spec": f"{self.main} (chat)"}
         cdir, cws = self.run.workspace(cid, head)
-        (cws / config.GEN).write_text(self.gen_text())
+        (cws / config.GEN).write_text((self.ws / config.GEN).read_text())
         print(f"{DIM}judging {cid} with every gate (a win also gets the 120-prompt check; several minutes)…{RST}")
+        t0 = time.time()
         with job_lock(f"temper chat {self.run.id}: judge {cid}"):
-            t0 = time.time()
             v = self.run.judge_proposal(cid, cws, head, prop, {"target": self.target, "flavor": "chat"})
             if v.get("win"):
                 self.run.judge.confirm(v)
-                wjson_safe(cdir / "verdict.json", v)
+                (cdir / "verdict.json").write_text(json.dumps(v, indent=1, default=str))
         self.last = v
         self.run.reflect(v)
         for g in v.get("gates", []):
-            ok = g.get("ok")
             extra = ", ".join(f"{k}={g[k]}" for k in g if k not in ("gate", "ok", "kernels", "tail"))
-            print(f"  {GRN + 'PASS' if ok else RED + 'FAIL'}{RST} {g['gate']:10s} {DIM}{short(extra, 120)}{RST}")
+            print(f"  {GRN + 'PASS' if g.get('ok') else RED + 'FAIL'}{RST} {g['gate']:10s} {DIM}{short(extra, 120)}{RST}")
         kb = ", ".join(f"{k} x{b['median_ratio']:.3f}" for k, b in (v.get("kernel_bench") or {}).items())
         e2e = ", ".join(f"{k} x{m['ratio']:.3f}" for k, m in (v.get("e2e") or {}).items())
         print(f"  kernels: {kb or '-'}\n  end-to-end: {e2e or '-'}")
@@ -206,9 +665,10 @@ class Session:
         print(f"  {B}{GRN if v.get('win') else RED}{verdict}{RST} {DIM}({time.time() - t0:.0f} s){RST}"
               + (f"  {B}/keep{RST} to commit it" if v.get("win") else ""))
         self.history.append(f"- {cid}: {verdict}; kernels {kb or '-'}")
-        # tell the agent on its next turn
-        self.pending = f"[Temper judge on your current change ({cid})]: {verdict}. kernels: {kb or '-'}. " \
-                       f"end-to-end: {e2e or '-'}. Failed gate: {v.get('failed') or 'none'}."
+        self.pending = (f"[Temper judge on your current change ({cid})]: {verdict}. kernels: {kb or '-'}. "
+                        f"end-to-end: {e2e or '-'}. Failed gate: {v.get('failed') or 'none'}.")
+        self.event("JUDGE " + self.pending)
+        self.flush_memory()
 
     def keep(self):
         v = self.last
@@ -220,56 +680,107 @@ class Session:
             return
         self.run.keep(v)
         sh(["git", "checkout", "-q", "--detach", self.run.head()], cwd=self.ws, check=False)
+        self.base_gen = (self.ws / config.GEN).read_text()
+        self.brain.rebase()
         print(f"{GRN}kept {v['id']} on {self.run.branch}{RST} {DIM}(promote later: temper promote {self.run.id}){RST}")
         self.pending = f"[Your change {v['id']} was kept; it is the new base. Continue from it.]"
+        self.event("KEPT " + v["id"])
 
     def status(self):
         t = gpu_temp()
-        print(f"  session {self.run.id}  target {self.target}  model {self.model}\n"
-              f"  spend ${self.cost:.2f} of ${self.a.max_cost:.2f}  judged {self.n}  "
+        m = self.memory
+        print(f"  session {self.run.id}  target {self.target}\n"
+              f"  main {self.main}   memory {m.spec if m.on else 'off'}"
+              + (f" ({m.updates} updates, {m.rejected} rejected as ungrounded, ${m.cost:.2f})" if m.on else "") + (f"  {RED}{m.error}{RST}" if m.error else "")
+              + f"\n  spend ${self.cost:.2f} of ${self.a.max_cost:.2f}  judged {self.n}  "
               f"kept {sum(1 for r in self.run.results if r.get('kept'))}  GPU {t if t is not None else '?'} °C\n"
               f"  base: {self.base_line}")
 
+    def memory_cmd(self, arg):
+        m = self.memory
+        if arg in ("on", "off"):
+            if arg == "on" and not m.spec:
+                spec = pick_model(self.run.dir, "memory", allow_cli=False)
+                if not spec:
+                    return
+                m.spec = spec
+            m.on = arg == "on"
+            save_prefs(memory=m.spec, memory_on=m.on)
+            print(f"  memory {'on: ' + m.spec if m.on else 'off'}")
+        elif arg == "model":
+            spec = pick_model(self.run.dir, "memory", allow_cli=False)
+            if spec:
+                m.spec, m.on = spec, True
+                save_prefs(memory=spec, memory_on=True)
+                print(f"  memory on: {spec}")
+        elif arg == "local":
+            mid = LocalServer.ensure(self.run.dir)
+            if mid:
+                m.spec, m.on = f"local:{mid}@{LOCAL_URL}", True
+                save_prefs(memory=m.spec, memory_on=True)
+                print(f"  memory on: {m.spec} {DIM}(runs only while it holds the GPU lock){RST}")
+        else:
+            print(f"  memory {'on: ' + m.spec if m.on else 'off'}  {m.updates} updates ({m.rejected} rejected as ungrounded)  ${m.cost:.2f}"
+                  + (f"  {RED}last error: {m.error}{RST}" if m.error else "")
+                  + f"\n  /memory on|off|model|local\n")
+            print(m.wait_text(5) or "  (empty)")
+
     def close(self):
+        if self.memory.on:
+            self.flush_memory()
+            self.memory.wait_text(120)
         rep = {"id": self.run.id, "target": self.target, "cost_usd": round(self.cost, 4), "mode": "chat",
-               "model": f"claude-code:{self.model}", "minutes": round((time.time() - self.started) / 60, 1),
+               "main": self.main, "memory": self.memory.spec if self.memory.on else None,
+               "minutes": round((time.time() - self.started) / 60, 1),
                "results": [{k: r.get(k) for k in ("id", "win", "kept", "decision", "failed", "score")}
                            for r in self.run.results]}
         (self.run.dir / "report.json").write_text(json.dumps(rep, indent=1, default=str))
         tree.remove(self.ws)
         self.run.close()
+        LocalServer.stop()
         kept = [r for r in self.run.results if r.get("kept")]
         print(f"session closed: ${self.cost:.2f}, {self.n} judged, {len(kept)} kept"
               + (f" on {self.run.branch}; promote: temper promote {self.run.id}" if kept else ""))
 
 
-def wjson_safe(path, obj):
-    try:
-        Path(path).write_text(json.dumps(obj, indent=1, default=str))
-    except OSError:
-        pass
-
-
-HELP = f"""{B}commands{RST}  /judge  /keep  /diff  /reset  /cost  /status  /help  /quit
-  anything else goes to the agent.  Ctrl-C stops the agent's current turn."""
+HELP = f"""{B}commands{RST}  /model [SPEC]  /provider  /memory [on|off|model|local]  /judge  /keep  /diff  /reset
+          /cost  /status  /help  /quit      anything else goes to the agent; Ctrl-C stops its turn"""
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="temper chat", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--target", default="matmul_t2q_mma3")
-    ap.add_argument("--model", default="opus", help="Claude Code model (opus, sonnet, ...)")
+    ap.add_argument("--model", help="main model spec (default: the last one used; asks if none)")
+    ap.add_argument("--memory", help="memory model spec (turns memory on)")
+    ap.add_argument("--no-memory", action="store_true")
     ap.add_argument("--max-cost", type=float, default=10.0, help="USD cap for the whole session")
     ap.add_argument("--turn-budget", type=float, default=3.0, help="USD cap per agent turn")
     ap.add_argument("--base-rev", default="HEAD")
     a = ap.parse_args(argv)
-    if not shutil.which("claude") or not shutil.which("bwrap"):
-        print("needs the claude CLI and bwrap on PATH")
+    if not shutil.which("bwrap"):
+        print("needs bwrap on PATH (the agent's sandbox)")
         return 2
-    s = Session(a)
-    s.pending = None
-    print(f"\n{B}temper chat{RST} · {a.target} · claude-code:{a.model} · budget ${a.max_cost:.2f}\n"
-          f"{DIM}{s.base_line}{RST}\n{HELP}\n"
+    p = prefs()
+    main_spec = a.model or p.get("main")
+    if not main_spec:
+        print(f"{B}temper chat{RST}: choose the main model (the agent)")
+        main_spec = pick_model(config.RUNS, "main")
+        if not main_spec:
+            return 1
+    try:
+        providers.parse(main_spec)
+    except ValueError as e:
+        print(e)
+        return 2
+    mem_spec = a.memory or p.get("memory")
+    mem_on = bool(a.memory) or (p.get("memory_on", False) and not a.no_memory)
+    if a.no_memory:
+        mem_on = False
+    save_prefs(main=main_spec)
+    s = Session(a, main_spec, mem_spec, mem_on)
+    print(f"\n{B}temper chat{RST} · {a.target} · main {main_spec} · memory {mem_spec if s.memory.on else 'off'}"
+          f" · budget ${a.max_cost:.2f}\n{DIM}{s.base_line}{RST}\n{HELP}\n"
           f"{DIM}try: \"read the kernel and the lessons, then propose 3 ideas ranked by expected gain\"{RST}\n")
     try:
         while True:
@@ -282,11 +793,27 @@ def main(argv=None):
                 continue
             if not msg:
                 continue
-            cmd = msg.split()[0].lower()
+            cmd, _, arg = msg.partition(" ")
+            cmd, arg = cmd.lower(), arg.strip()
             if cmd in ("/quit", "/exit", "/q"):
                 break
             if cmd == "/help":
                 print(HELP)
+            elif cmd == "/model":
+                spec = arg or pick_model(s.run.dir, "main")
+                if spec:
+                    try:
+                        s.set_main(spec, s.brain)
+                        save_prefs(main=spec)
+                        print(f"  main model: {spec}")
+                    except ValueError as e:
+                        print(f"  {RED}{e}{RST}")
+                else:
+                    print(f"  main model: {s.main}")
+            elif cmd == "/provider":
+                provider_menu()
+            elif cmd == "/memory":
+                s.memory_cmd(arg)
             elif cmd == "/judge":
                 s.judge()
             elif cmd == "/keep":
@@ -294,19 +821,18 @@ def main(argv=None):
             elif cmd == "/diff":
                 print(s.diff() or "(no change)")
             elif cmd == "/reset":
-                sh(["git", "checkout", "--", config.GEN], cwd=s.ws, check=False)
+                (s.ws / config.GEN).write_text(s.base_gen)
                 print("generator restored")
                 s.pending = "[The human restored the generator to the base version.]"
+                s.event("HUMAN restored the generator")
             elif cmd == "/cost":
-                print(f"${s.cost:.2f} of ${a.max_cost:.2f}")
+                print(f"  ${s.cost:.2f} of ${a.max_cost:.2f}" + ("" if s.priced else " (main model price unknown)")
+                      + (f"; memory ${s.memory.cost:.2f}" if s.memory.on else ""))
             elif cmd == "/status":
                 s.status()
             elif cmd.startswith("/"):
                 print(f"unknown command {cmd}; /help")
             else:
-                if s.pending:
-                    msg = s.pending + "\n\n" + msg
-                    s.pending = None
                 s.turn(msg)
     finally:
         s.close()

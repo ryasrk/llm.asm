@@ -342,6 +342,8 @@ def _openai(sp, system, messages, tools, max_tokens, temperature, opts):
         body["usage"] = {"include": True}  # OpenRouter then reports the call's real cost
     if opts.get("effort") and sp.provider in ("openai", "openrouter", "xai"):
         body["reasoning_effort"] = opts["effort"]
+    if opts.get("extra_body"):   # provider-specific fields, e.g. chat_template_kwargs for local Qwen3
+        body.update(opts["extra_body"])
     hdr = {}
     if _key(sp):
         hdr["authorization"] = f"Bearer {_key(sp)}"
@@ -382,7 +384,8 @@ def complete(spec, system, messages, tools=None, max_tokens=4096, temperature=No
     sp = parse(spec)
     if sp.kind != "api":
         raise ProviderError(f"{sp} is a CLI agent, not a chat API (use its proposer)")
-    if sp.provider != "local" and not _key(sp):
+    custom = (sp.api_key_env or "").startswith("TEMPER_CUSTOM_")   # a custom endpoint may need no key
+    if sp.provider != "local" and not custom and not _key(sp):
         raise ProviderError(f"{sp.api_key_env} is not set (needed for {sp})", fatal=True)
     fn = _anthropic if PROVIDERS[sp.provider][0] == "anthropic" else _openai
     return fn(sp, system, messages, tools, max_tokens, temperature, opts)
@@ -433,8 +436,124 @@ def families():
           "groq": "groq:llama-3.3-70b-versatile", "mistral": "mistral:mistral-large-latest", "xai": "xai:grok-4",
           "together": "together:<model>", "local": "local:<model>@http://127.0.0.1:8080/v1"}
     out = [("claude-code", "claude-code:opus", "claude CLI"), ("codex", "codex[:<model>]", "codex CLI")]
-    return out + [(p, ex[p], PROVIDERS[p][2]) for p in PROVIDERS]
+    return out + [(p, ex.get(p, f"{p}:<model>"), PROVIDERS[p][2]) for p in PROVIDERS]
 
 
 def priced_models(provider):
     return {k.split(":", 1)[1]: v for k, v in _table().items() if k.startswith(provider + ":")}
+
+
+# ------------------------------------------------------------------------------------------------
+# User provider registry (`temper chat` /provider): custom OpenAI-compatible endpoints and keys for
+# the built-in providers, kept in ~/.config/temper/providers.json (mode 0600, never logged).
+# Loaded at import: a stored key fills the provider's environment variable unless the environment
+# already sets it; a custom provider becomes a normal PROVIDERS entry, so parse / complete /
+# available / redact treat it like a built-in one ("<name>:<model>").
+REGISTRY = Path(os.environ.get("TEMPER_PROVIDERS_FILE", Path.home() / ".config/temper/providers.json"))
+_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+
+
+def _custom_env(name):
+    return "TEMPER_CUSTOM_" + re.sub(r"[^A-Z0-9]", "_", name.upper()) + "_KEY"
+
+
+def registry():
+    try:
+        r = json.loads(REGISTRY.read_text())
+        return {"custom": dict(r.get("custom") or {}), "keys": dict(r.get("keys") or {})}
+    except (OSError, ValueError):
+        return {"custom": {}, "keys": {}}
+
+
+def _save_registry(r):
+    REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    tmp = REGISTRY.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(r, f, indent=1)
+    os.replace(tmp, REGISTRY)
+    os.chmod(REGISTRY, 0o600)
+
+
+def load_registry():
+    r = registry()
+    for prov, key in r["keys"].items():
+        if prov in PROVIDERS and key and not os.environ.get(PROVIDERS[prov][2]):
+            os.environ[PROVIDERS[prov][2]] = key
+    for name, c in r["custom"].items():
+        if not _NAME.fullmatch(name) or name in CLI or (name in PROVIDERS and not name.startswith("custom")
+                                                       and PROVIDERS[name][2] != _custom_env(name)):
+            continue
+        env = _custom_env(name)
+        PROVIDERS[name] = ("openai", str(c.get("base_url", "")).rstrip("/"), env)
+        if c.get("api_key"):
+            os.environ[env] = c["api_key"]
+
+
+def add_custom(name, base_url, api_key=""):
+    """Register an OpenAI-compatible endpoint as provider `name` (spec: name:<model>)."""
+    name = name.strip().lower()
+    if not _NAME.fullmatch(name):
+        raise ValueError("name: lowercase letters, digits, - and _, starting with a letter")
+    if name in CLI or (name in PROVIDERS and PROVIDERS[name][2] != _custom_env(name)):
+        raise ValueError(f"{name!r} is a built-in provider; choose another name")
+    if not re.match(r"https?://", base_url.strip()):
+        raise ValueError("base URL must start with http:// or https:// (e.g. https://host/v1)")
+    r = registry()
+    r["custom"][name] = {"base_url": base_url.strip().rstrip("/"), "api_key": api_key.strip()}
+    _save_registry(r)
+    load_registry()
+    return name
+
+
+def remove_custom(name):
+    r = registry()
+    if r["custom"].pop(name, None) is None:
+        return False
+    _save_registry(r)
+    PROVIDERS.pop(name, None)
+    os.environ.pop(_custom_env(name), None)
+    return True
+
+
+def set_key(provider, api_key):
+    if provider not in PROVIDERS or provider == "local":
+        raise ValueError(f"unknown built-in provider {provider!r}")
+    r = registry()
+    r["keys"][provider] = api_key.strip()
+    _save_registry(r)
+    os.environ[PROVIDERS[provider][2]] = api_key.strip()
+
+
+def list_models(provider, base_url=None, timeout=15):
+    """Model ids from GET <base>/models of a provider (or of a local base URL)."""
+    if provider == "local":
+        base, key = (base_url or "").rstrip("/"), os.environ.get("LOCAL_API_KEY", "")
+    else:
+        if provider not in PROVIDERS:
+            raise ValueError(f"unknown provider {provider!r}")
+        proto, base, env = PROVIDERS[provider]
+        base = os.environ.get(f"TEMPER_{provider.upper()}_BASE_URL", base or "").rstrip("/")
+        key = os.environ.get(env, "").strip()
+    hdr = {}
+    if provider == "anthropic":
+        hdr = {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION}
+    elif key:
+        hdr = {"authorization": f"Bearer {key}"}
+    r = _http("GET", f"{base}/models", hdr, timeout=timeout, retries=1, backoff=1.0)
+    return sorted(str(m.get("id")) for m in (r.get("data") or []) if isinstance(m, dict) and m.get("id"))
+
+
+def usable_providers():
+    """API providers that can be called now: key present, custom with a base URL, or local."""
+    out = []
+    for p, (proto, base, env) in PROVIDERS.items():
+        if p == "local":
+            continue
+        if os.environ.get(env, "").strip() or (env.startswith("TEMPER_CUSTOM_") and base):
+            out.append(p)
+    return out
+
+
+load_registry()
+

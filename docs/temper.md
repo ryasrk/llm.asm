@@ -9,7 +9,7 @@ The name comes from tempering steel: heat, test, keep only what holds.
 
 ```bash
 PY=~/LLM/.venv/bin/python
-$PY -m temper chat --target matmul_t2q_mma3      # interactive agent: you steer it, /judge runs every gate, /keep is yours
+$PY -m temper chat --target matmul_t2q_mma3      # interactive agent on any model (/model, /provider, /memory); /judge gates, /keep is yours
 $PY -m temper tui                           # terminal UI: runs, live logs, GPU temp, job lock; start / stop / promote
 $PY -m temper selftest                      # verify the harness itself with replays (no LLM, ~25 min)
 $PY -m temper gate                          # judge your working-copy scripts/gen_t2_ptx.py vs HEAD
@@ -128,6 +128,7 @@ fallback written; the repair round was added after that), the second invocation'
 | `replays.py` | self-test: a known win and negative cases the judge must decide correctly, plus the parallel scenario |
 | `workflow.py` | `status`, `promote`, `campaign` (bandit allocator), `consolidate` (playbooks) |
 | `test_workflow.py` | tests for workflow.py (no GPU, no LLM spend) |
+| `chat.py` + `test_chat.py` | interactive agent session: any OpenAI-compatible / Anthropic / custom / local llm.asm / Claude Code main model, optional async memory model with a grounding check, context compaction |
 | `test_gpu_guard.py` | tests for the job lock, serial GPU lock, thermal guard and cooldown (no GPU) |
 | `playbooks/` | consolidated per-target playbooks, included in proposer prompts |
 | `searchtest.py` | self-test cases `search-logic` (no GPU) and `parallel-frontier` (replay proposers in parallel) |
