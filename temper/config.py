@@ -21,6 +21,17 @@ ALLOWED = {GEN}
 LESSONS = ROOT / "temper/lessons"
 KNOWLEDGE = ROOT / "temper/knowledge"
 
+# proposers / providers (providers.py, agent.py, proposer.CodexProposer)
+DEFAULT_PROPOSER = "claude-code:opus"  # `temper run --proposer` default (today's behaviour)
+PROVIDER_TIMEOUT = 600.0      # seconds per HTTP request to a model API (non-streaming turns can be long)
+PROVIDER_RETRIES = 5          # retries on 429 / 5xx / timeouts (exponential backoff, Retry-After honoured)
+PROVIDER_BACKOFF = 2.0        # first backoff in seconds (doubles, capped at 60)
+AGENT_MAX_TURNS = 60          # model turns per ApiProposer attempt
+AGENT_MAX_TOKENS = 16000      # max output tokens per turn
+AGENT_TOOL_OUTPUT = 12000     # characters of tool output returned to the model (head + tail kept)
+AGENT_EFFORT = os.environ.get("TEMPER_EFFORT") or None   # reasoning effort sent to APIs that take one
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", HOME / ".codex"))
+
 
 @dataclass
 class Settings:

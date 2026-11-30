@@ -1,0 +1,36 @@
+{
+ "_comment": [
+  "USD per million tokens: in = uncached input, out = output, cached_in = cache read, cache_write_in = cache write (5 min TTL).",
+  "VERIFY AGAINST THE PROVIDER PRICING PAGES before relying on a number: prices change, and the non-Anthropic rows",
+  "were entered from memory of 2025-2026 list prices. Edit freely; unknown models cost 0 with a warning, so a run's",
+  "--max-cost cannot stop them (only the agent's --max-turns does). OpenRouter reports the real cost per call",
+  "(usage.cost), which wins over this table. local:<model>@<url> is always free.",
+  "Keys: '<provider>:<model>'. A key ending in '*' matches any model with that prefix (longest prefix wins)."
+ ],
+ "anthropic:claude-fable-5-2":   {"in": 8.0,  "out": 40.0, "cached_in": 0.20, "cache_write_in": 10.0, "as_of": "2026-11", "source": "Anthropic models table"},
+ "anthropic:claude-fable-5-1":   {"in": 10.0, "out": 50.0, "cached_in": 0.25, "cache_write_in": 12.5, "as_of": "2026-11", "source": "Anthropic models table"},
+ "anthropic:claude-opus-5-5":    {"in": 4.0,  "out": 20.0, "cached_in": 0.20, "cache_write_in": 5.0,  "as_of": "2026-11", "source": "Anthropic models table"},
+ "anthropic:claude-opus-5":      {"in": 5.0,  "out": 25.0, "cached_in": 0.50, "cache_write_in": 6.25, "as_of": "2026-11", "source": "Anthropic models table"},
+ "anthropic:claude-opus-4-8":    {"in": 5.0,  "out": 25.0, "cached_in": 0.50, "cache_write_in": 6.25, "as_of": "2026-11", "source": "Anthropic models table"},
+ "anthropic:claude-sonnet-5-5":  {"in": 2.0,  "out": 10.0, "cached_in": 0.10, "cache_write_in": 2.5,  "as_of": "2026-11", "source": "Anthropic models table"},
+ "anthropic:claude-sonnet-5":    {"in": 2.0,  "out": 10.0, "cached_in": 0.20, "cache_write_in": 2.5,  "as_of": "2026-11", "source": "Anthropic models table"},
+ "anthropic:claude-sonnet-4-6":  {"in": 3.0,  "out": 15.0, "cached_in": 0.30, "cache_write_in": 3.75, "as_of": "2026-11", "source": "Anthropic models table"},
+ "anthropic:claude-haiku-5-5":   {"in": 0.10, "out": 0.50, "cached_in": 0.01, "cache_write_in": 0.125, "as_of": "2026-11", "source": "Anthropic models table (prompts up to 100K tokens)"},
+ "anthropic:claude-haiku-4-5":   {"in": 1.0,  "out": 5.0,  "cached_in": 0.10, "cache_write_in": 1.25, "as_of": "2026-11", "source": "Anthropic models table"},
+
+ "openai:gpt-5":                 {"in": 1.25, "out": 10.0, "cached_in": 0.125, "as_of": "2025", "source": "from memory, VERIFY"},
+ "openai:gpt-5-mini":            {"in": 0.25, "out": 2.0,  "cached_in": 0.025, "as_of": "2025", "source": "from memory, VERIFY"},
+ "openai:gpt-4.1":               {"in": 2.0,  "out": 8.0,  "cached_in": 0.50, "as_of": "2025", "source": "from memory, VERIFY"},
+ "openai:gpt-4.1-mini":          {"in": 0.40, "out": 1.60, "cached_in": 0.10, "as_of": "2025", "source": "from memory, VERIFY"},
+ "openai:o3":                    {"in": 2.0,  "out": 8.0,  "cached_in": 0.50, "as_of": "2025", "source": "from memory, VERIFY"},
+
+ "gemini:gemini-2.5-pro":        {"in": 1.25, "out": 10.0, "as_of": "2025", "source": "from memory, prompts <= 200K tokens, VERIFY"},
+ "gemini:gemini-2.5-flash":      {"in": 0.30, "out": 2.50, "as_of": "2025", "source": "from memory, VERIFY"},
+
+ "deepseek:deepseek-chat":       {"in": 0.28, "out": 0.42, "cached_in": 0.028, "as_of": "2025", "source": "from memory, VERIFY"},
+ "deepseek:deepseek-reasoner":   {"in": 0.28, "out": 0.42, "cached_in": 0.028, "as_of": "2025", "source": "from memory, VERIFY"},
+
+ "xai:grok-4":                   {"in": 3.0,  "out": 15.0, "as_of": "2025", "source": "from memory, VERIFY"},
+ "mistral:mistral-large-latest": {"in": 2.0,  "out": 6.0,  "as_of": "2025", "source": "from memory, VERIFY"},
+ "groq:llama-3.3-70b-versatile": {"in": 0.59, "out": 0.79, "as_of": "2025", "source": "from memory, VERIFY"}
+}

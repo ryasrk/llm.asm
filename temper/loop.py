@@ -305,7 +305,8 @@ class Run:
             kb = ", ".join(f"{k} x{b['median_ratio']:.3f}" for k, b in v.get("kernel_bench", {}).items())
             e = ", ".join(f"{k} x{m['ratio']:.3f}" for k, m in v.get("e2e", {}).items())
             p = v.get("proposal", {})
-            pr = f"{p.get('seconds', '-')} s, ${float(p.get('cost_usd', 0) or 0):.2f}" if p else ""
+            pr = (f"{p.get('spec') or ''} {p.get('seconds', '-')} s, ${float(p.get('cost_usd', 0) or 0):.2f}"
+                  .strip() if p else "")
             rows.append(f"| {v['id']} | {v.get('parent', '')} | {v.get('notes', {}).get('tag', '')} | "
                         f"{v.get('task', {}).get('angle', '')} | {v.get('class', '')} | {v.get('failed', '')} | {kb} | "
                         f"{e} | {pr} | {'KEPT' if v.get('kept') else v.get('decision', 'rejected')} |")

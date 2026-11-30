@@ -1,4 +1,4 @@
-"""Cloud / local LLM providers for Temper (contract; implementation in progress).
+"""Cloud / local LLM providers for Temper (stdlib only: urllib, no SDKs).
 
 Model spec strings, used everywhere a model is chosen (CLI `--proposer`, campaign configs):
 
@@ -28,4 +28,413 @@ Stable interface (other modules code against exactly this):
 
 The agent loop (temper/agent.py) turns any `complete`-capable spec into a proposer with tools
 (read files, edit the generator, run unit tests, run the A/B benchmark, write notes).
+
+Implementation notes
+  - Keys come only from the environment (Spec.api_key_env); they are never logged or written, and
+    every error message passes through redact().
+  - Usage.input is the TOTAL prompt size (uncached + cache reads + cache writes, for every
+    provider); Usage.cached the cache reads, Usage.cache_write the cache writes (Anthropic).
+  - An assistant message may carry "provider_content" (Reply.raw's native content blocks, set by
+    the agent loop); the Anthropic adapter re-sends it verbatim so thinking blocks survive the
+    tool loop. Other adapters ignore it.
+  - Base URLs can be overridden per provider with TEMPER_<PROVIDER>_BASE_URL (tests, proxies).
+  - Errors raise ProviderError(message, status, fatal); fatal = the account/key is unusable
+    (401/403/402, exhausted quota) and the run should halt instead of launching more proposers.
 """
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+PRICING = Path(__file__).resolve().parent / "pricing.json"
+ANTHROPIC_VERSION = "2026-10-21"
+USER_AGENT = "temper/1"
+
+# provider -> (wire protocol, default base url, key env var)
+PROVIDERS = {
+    "anthropic": ("anthropic", "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY"),
+    "openai": ("openai", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "gemini": ("openai", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
+    "openrouter": ("openai", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    "deepseek": ("openai", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
+    "groq": ("openai", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    "mistral": ("openai", "https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
+    "xai": ("openai", "https://api.x.ai/v1", "XAI_API_KEY"),
+    "together": ("openai", "https://api.together.xyz/v1", "TOGETHER_API_KEY"),
+    "local": ("openai", None, "LOCAL_API_KEY"),  # key optional (scripts/server.py --api-key)
+}
+CLI = {"claude-code": ("claude", "opus"), "codex": ("codex", None)}  # spec -> (binary, default model)
+
+
+class ProviderError(RuntimeError):
+    def __init__(self, message, status=None, fatal=False):
+        super().__init__(redact(message))
+        self.status, self.fatal = status, fatal
+
+
+@dataclass
+class Spec:
+    kind: str            # "cli" (claude-code, codex: an external agent) | "api" (complete() works)
+    provider: str
+    model: str
+    base_url: str = None
+    api_key_env: str = None
+
+    def __str__(self):
+        if self.provider == "local":
+            return f"local:{self.model}@{self.base_url}"
+        return f"{self.provider}:{self.model}" if self.model else self.provider
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict
+
+
+@dataclass
+class Usage:
+    input: int = 0
+    output: int = 0
+    cached: int = 0
+    cache_write: int = 0
+
+
+@dataclass
+class Reply:
+    text: str
+    tool_calls: list = field(default_factory=list)
+    usage: Usage = field(default_factory=Usage)
+    cost_usd: float = 0.0
+    raw: dict = field(default_factory=dict)
+    stop_reason: str = None
+
+
+# ------------------------------------------------------------------------------------------------
+def parse(spec):
+    """'anthropic:claude-opus-5-5' -> Spec. Accepts a Spec (returned as is)."""
+    if isinstance(spec, Spec):
+        return spec
+    s = str(spec).strip()
+    head, _, rest = s.partition(":")
+    head = head.strip().lower()
+    if head in CLI:
+        return Spec("cli", head, rest.strip() or CLI[head][1])
+    if head not in PROVIDERS:
+        raise ValueError(f"unknown provider in model spec {s!r}; known: {', '.join(list(CLI) + list(PROVIDERS))}")
+    proto, base, key = PROVIDERS[head]
+    if head == "local":
+        model, at, url = rest.rpartition("@")
+        if not at or not model or not re.match(r"https?://", url):
+            raise ValueError(f"local spec must be local:<model>@<base_url>, got {s!r}")
+        return Spec("api", "local", model, url.rstrip("/"), key)
+    if not rest.strip():
+        raise ValueError(f"model spec {s!r} needs a model: {head}:<model>")
+    base = os.environ.get(f"TEMPER_{head.upper()}_BASE_URL", base).rstrip("/")
+    return Spec("api", head, rest.strip(), base, key)
+
+
+def _key(sp):
+    return os.environ.get(sp.api_key_env or "", "").strip()
+
+
+_KEY_PATTERNS = re.compile(r"(sk-[A-Za-z0-9_\-]{8,}|AIza[0-9A-Za-z_\-]{20,}|gsk_[A-Za-z0-9]{10,}|xai-[A-Za-z0-9]{10,}"
+                           r"|(?i:bearer)\s+[A-Za-z0-9._\-]{8,})")
+
+
+def redact(text):
+    """Remove every known key value (and anything key-shaped) from a message."""
+    text = str(text)
+    for _, _, env in PROVIDERS.values():
+        v = os.environ.get(env, "").strip()
+        if len(v) >= 6:
+            text = text.replace(v, "[REDACTED]")
+    return _KEY_PATTERNS.sub("[REDACTED]", text)
+
+
+# ------------------------------------------------------------------------------------------------
+_warned = set()
+_wlock = threading.Lock()
+
+
+def _warn(msg):
+    with _wlock:
+        if msg not in _warned:
+            _warned.add(msg)
+            print(f"[temper providers] warning: {msg}", file=sys.stderr, flush=True)
+
+
+def _table():
+    try:
+        return {k: v for k, v in json.loads(PRICING.read_text()).items() if not k.startswith("_")}
+    except (OSError, ValueError) as e:
+        _warn(f"cannot read {PRICING}: {e}")
+        return {}
+
+
+def price_entry(spec):
+    """The full pricing.json row for a spec (with in/out/cached_in/cache_write_in), or None."""
+    sp = parse(spec)
+    if sp.provider == "local":
+        return {"in": 0.0, "out": 0.0, "cached_in": 0.0, "cache_write_in": 0.0, "source": "local: free"}
+    t = _table()
+    key = f"{sp.provider}:{sp.model}"
+    if key in t:
+        return t[key]
+    pref = [k for k in t if k.endswith("*") and key.startswith(k[:-1])]
+    return t[max(pref, key=len)] if pref else None
+
+
+def price(spec):
+    e = price_entry(spec)
+    return None if e is None else (float(e["in"]), float(e["out"]))
+
+
+def cost(spec, usage):
+    e = price_entry(spec)
+    if e is None:
+        _warn(f"no price for {parse(spec)} in {PRICING.name}: its cost counts as $0 (budget limits cannot stop it)")
+        return 0.0
+    pin, pout = float(e["in"]), float(e["out"])
+    pc = float(e.get("cached_in", pin))
+    pw = float(e.get("cache_write_in", pin))
+    plain = max(0, usage.input - usage.cached - usage.cache_write)
+    return (plain * pin + usage.cached * pc + usage.cache_write * pw + usage.output * pout) / 1e6
+
+
+# ------------------------------------------------------------------------------------------------
+def _http(method, url, headers, body=None, timeout=300.0, retries=5, backoff=2.0):
+    """JSON request with retries on 408/409/429/5xx/529 and network errors. Returns the parsed body."""
+    data = json.dumps(body).encode() if body is not None else None
+    hdr = {"content-type": "application/json", "user-agent": USER_AGENT, **headers}
+    last = None
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, headers=hdr, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                txt = r.read().decode("utf-8", "replace")
+            try:
+                return json.loads(txt)
+            except ValueError:
+                raise ProviderError(f"{url}: response is not JSON: {txt[:300]}")
+        except urllib.error.HTTPError as e:
+            txt = e.read().decode("utf-8", "replace")[:1000] if e.fp else ""
+            st = e.code
+            quota = "insufficient_quota" in txt or "credit balance" in txt.lower()
+            if st in (401, 403) or st == 402 or quota:
+                raise ProviderError(f"{url}: HTTP {st} ({'auth' if st in (401, 403) else 'billing/quota'}): {txt[:400]}",
+                                    status=st, fatal=True)
+            if st in (408, 409, 429, 500, 502, 503, 504, 529) and attempt < retries:
+                ra = e.headers.get("retry-after") if e.headers else None
+                try:
+                    wait = min(float(ra), 120.0) if ra else None
+                except ValueError:
+                    wait = None
+                wait = wait if wait is not None else min(backoff * 2 ** attempt, 60.0)
+                last = f"HTTP {st}: {txt[:200]}"
+                time.sleep(wait)
+                continue
+            raise ProviderError(f"{url}: HTTP {st}: {txt[:600]}", status=st, fatal=False)
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+            last = f"{type(e).__name__}: {e}"
+            if attempt < retries:
+                time.sleep(min(backoff * 2 ** attempt, 60.0))
+                continue
+            raise ProviderError(f"{url}: network error after {retries + 1} attempts: {last}")
+    raise ProviderError(f"{url}: giving up after {retries + 1} attempts: {last}")
+
+
+def _settings():
+    try:
+        from . import config
+        return getattr(config, "PROVIDER_TIMEOUT", 300.0), getattr(config, "PROVIDER_RETRIES", 5), \
+            getattr(config, "PROVIDER_BACKOFF", 2.0)
+    except ImportError:
+        return 300.0, 5, 2.0
+
+
+# ------------------------------------------------------------------------------------------------
+def _anthropic(sp, system, messages, tools, max_tokens, temperature, opts):
+    out, pending = [], []
+
+    def flush():
+        if pending:
+            out.append({"role": "user", "content": list(pending)})
+            pending.clear()
+    for m in messages:
+        if m["role"] == "tool":
+            pending.append({"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": str(m["content"]),
+                            **({"is_error": True} if m.get("is_error") else {})})
+            continue
+        flush()
+        if m["role"] == "assistant":
+            if m.get("provider_content"):
+                blocks = list(m["provider_content"])
+            else:
+                blocks = ([{"type": "text", "text": m["content"]}] if m.get("content") else []) + [
+                    {"type": "tool_use", "id": t.id, "name": t.name, "input": t.arguments} for t in m.get("tool_calls") or []]
+            out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": "(no text)"}]})
+        else:
+            out.append({"role": "user", "content": [{"type": "text", "text": str(m["content"])}]})
+    flush()
+    # prompt caching: the system prompt (large, stable) and the conversation so far
+    if out and out[-1]["content"]:
+        out[-1]["content"][-1] = {**out[-1]["content"][-1], "cache_control": {"type": "ephemeral"}}
+    body = {"model": sp.model, "max_tokens": max_tokens, "messages": out}
+    if system:
+        body["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+    if tools:
+        body["tools"] = [{"name": t["name"], "description": t.get("description", ""),
+                          "input_schema": t.get("parameters") or {"type": "object", "properties": {}}} for t in tools]
+    if opts.get("effort"):
+        body["output_config"] = {"effort": opts["effort"]}
+    # temperature: rejected by anthropic-version 2026-10-21 on every model, so it is not sent
+    timeout, retries, backoff = _settings()
+    r = _http("POST", f"{sp.base_url}/messages", {"x-api-key": _key(sp), "anthropic-version": ANTHROPIC_VERSION},
+              body, timeout=opts.get("timeout", timeout), retries=opts.get("retries", retries),
+              backoff=opts.get("backoff", backoff))
+    text, calls = [], []
+    for b in r.get("content") or []:
+        if b.get("type") == "text":
+            text.append(b.get("text", ""))
+        elif b.get("type") == "tool_use":
+            calls.append(ToolCall(b.get("id", ""), b.get("name", ""), b.get("input") or {}))
+    u = r.get("usage") or {}
+    cr, cw = int(u.get("cache_read_input_tokens") or 0), int(u.get("cache_creation_input_tokens") or 0)
+    usage = Usage(int(u.get("input_tokens") or 0) + cr + cw, int(u.get("output_tokens") or 0), cr, cw)
+    stop = r.get("stop_reason")
+    if stop == "refusal":
+        det = r.get("stop_details") or {}
+        text.append(f"[the model declined: {det.get('category') or 'refusal'}]")
+    return Reply("\n".join(t for t in text if t), calls, usage, cost(sp, usage), r, stop)
+
+
+def _openai(sp, system, messages, tools, max_tokens, temperature, opts):
+    msgs = [{"role": "system", "content": system}] if system else []
+    for m in messages:
+        if m["role"] == "tool":
+            msgs.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": str(m["content"])})
+        elif m["role"] == "assistant" and m.get("tool_calls"):
+            msgs.append({"role": "assistant", "content": m.get("content") or None, "tool_calls": [
+                {"id": t.id, "type": "function", "function": {"name": t.name, "arguments": json.dumps(t.arguments)}}
+                for t in m["tool_calls"]]})
+        else:
+            msgs.append({"role": m["role"], "content": str(m.get("content") or "")})
+    body = {"model": sp.model, "messages": msgs}
+    # OpenAI's reasoning models take only max_completion_tokens; the compatible servers take max_tokens
+    body["max_completion_tokens" if sp.provider == "openai" else "max_tokens"] = max_tokens
+    if temperature is not None:
+        body["temperature"] = temperature
+    if tools:
+        body["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
+                          "parameters": t.get("parameters") or {"type": "object", "properties": {}}}} for t in tools]
+    if sp.provider == "openrouter":
+        body["usage"] = {"include": True}  # OpenRouter then reports the call's real cost
+    if opts.get("effort") and sp.provider in ("openai", "openrouter", "xai"):
+        body["reasoning_effort"] = opts["effort"]
+    hdr = {}
+    if _key(sp):
+        hdr["authorization"] = f"Bearer {_key(sp)}"
+    if sp.provider == "openrouter":
+        hdr["x-title"] = "Temper"
+    timeout, retries, backoff = _settings()
+    r = _http("POST", f"{sp.base_url}/chat/completions", hdr, body, timeout=opts.get("timeout", timeout),
+              retries=opts.get("retries", retries), backoff=opts.get("backoff", backoff))
+    if r.get("error"):  # some gateways answer 200 with an error object
+        raise ProviderError(f"{sp}: {json.dumps(r['error'])[:500]}")
+    ch = (r.get("choices") or [{}])[0]
+    msg = ch.get("message") or {}
+    calls = []
+    for i, t in enumerate(msg.get("tool_calls") or []):
+        fn = t.get("function") or {}
+        a = fn.get("arguments")
+        if isinstance(a, str):
+            try:
+                a = json.loads(a) if a.strip() else {}
+            except ValueError:
+                a = {"_unparsed": a}
+        calls.append(ToolCall(t.get("id") or f"call_{i}", fn.get("name", ""), a if isinstance(a, dict) else {"_value": a}))
+    u = r.get("usage") or {}
+    det = u.get("prompt_tokens_details") or {}
+    usage = Usage(int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0),
+                  int(det.get("cached_tokens") or u.get("prompt_cache_hit_tokens") or 0))
+    c = u.get("cost")
+    c = float(c) if isinstance(c, (int, float)) and sp.provider == "openrouter" else cost(sp, usage)
+    content = msg.get("content")
+    if isinstance(content, list):  # content parts
+        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return Reply(content or "", calls, usage, c, r, ch.get("finish_reason"))
+
+
+def complete(spec, system, messages, tools=None, max_tokens=4096, temperature=None, **opts):
+    """One chat turn (see the module doc). Extra options: effort (reasoning effort, sent only when
+    given), timeout, retries, backoff."""
+    sp = parse(spec)
+    if sp.kind != "api":
+        raise ProviderError(f"{sp} is a CLI agent, not a chat API (use its proposer)")
+    if sp.provider != "local" and not _key(sp):
+        raise ProviderError(f"{sp.api_key_env} is not set (needed for {sp})", fatal=True)
+    fn = _anthropic if PROVIDERS[sp.provider][0] == "anthropic" else _openai
+    return fn(sp, system, messages, tools, max_tokens, temperature, opts)
+
+
+# ------------------------------------------------------------------------------------------------
+def available(spec, network=True):
+    """(ok, reason) without spending money: CLI present and logged in / key present, plus (network=True)
+    a models-list GET to check the key and the endpoint."""
+    try:
+        sp = parse(spec)
+    except ValueError as e:
+        return False, str(e)
+    if sp.kind == "cli":
+        binary = CLI[sp.provider][0]
+        path = shutil.which(binary)
+        if not path:
+            return False, f"`{binary}` not on PATH"
+        if sp.provider == "codex":
+            try:
+                r = subprocess.run([binary, "login", "status"], capture_output=True, text=True, timeout=20)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return False, f"codex login status failed: {e}"
+            msg = (r.stdout + r.stderr).strip().splitlines()
+            return r.returncode == 0, (msg[-1] if msg else f"exit {r.returncode}")
+        return True, f"{path}"
+    key = _key(sp)
+    if sp.provider != "local" and not key:
+        return False, f"{sp.api_key_env} not set"
+    if not network:
+        return True, f"{sp.api_key_env} set" if key else "no key needed"
+    hdr = {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION} if sp.provider == "anthropic" else (
+        {"authorization": f"Bearer {key}"} if key else {})
+    try:
+        r = _http("GET", f"{sp.base_url}/models", hdr, timeout=10, retries=1, backoff=1.0)
+    except ProviderError as e:
+        return False, str(e)[:200]
+    ids = [m.get("id") for m in (r.get("data") or []) if isinstance(m, dict)]
+    if ids and sp.model not in ids and not any(sp.model.endswith(i) or i.endswith(sp.model) for i in ids):
+        return True, f"reachable; model {sp.model} not in its list of {len(ids)} (may still work)"
+    return True, "reachable" + (f", {len(ids)} models" if ids else "")
+
+
+def families():
+    """Spec families for `temper providers`: (family, example spec, key env or CLI)."""
+    ex = {"anthropic": "anthropic:claude-opus-5-5", "openai": "openai:gpt-5", "gemini": "gemini:gemini-2.5-pro",
+          "openrouter": "openrouter:deepseek/deepseek-chat", "deepseek": "deepseek:deepseek-chat",
+          "groq": "groq:llama-3.3-70b-versatile", "mistral": "mistral:mistral-large-latest", "xai": "xai:grok-4",
+          "together": "together:<model>", "local": "local:<model>@http://127.0.0.1:8080/v1"}
+    out = [("claude-code", "claude-code:opus", "claude CLI"), ("codex", "codex[:<model>]", "codex CLI")]
+    return out + [(p, ex[p], PROVIDERS[p][2]) for p in PROVIDERS]
+
+
+def priced_models(provider):
+    return {k.split(":", 1)[1]: v for k, v in _table().items() if k.startswith(provider + ":")}

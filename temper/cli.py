@@ -3,7 +3,9 @@
   python -m temper selftest [--only NAME]          verify the harness with replays (no LLM)
   python -m temper gate [--gen FILE | --patch P] [--base-rev R]   judge a generator / a patch vs a base
   python -m temper run --target K [--steps N] [--k K] [--mode parallel|sequential] [--max-parallel 3]
-                       [--max-cost USD] [--flavors invariant,architecture] [--model opus] [--budget 5]
+                       [--max-cost USD] [--flavors invariant,architecture] [--budget 5]
+                       [--proposer SPEC[,SPEC...]] [--model opus] [--max-turns N]
+  python -m temper providers [--check]             proposer model specs, keys / CLIs found, pricing
   python -m temper lessons [--prune]
   python -m temper status [--run ID] [--json] [--all]   runs, wins, near-misses, cost, hit rates
   python -m temper promote RUN [--onto REV] [--yes]      re-verify a run's kept commits onto REV -> promote/<run>
@@ -19,8 +21,15 @@ run: each step asks K proposers per flavor (Harness2: K invariant + K architectu
   (correct, kernel ratio above 1 but below the win margin). Nothing is kept unless the judge declares
   a win against the run's best. --max-cost caps the summed proposer cost of the whole run; --budget
   is the per-proposer limit. Tree: <run>/tree.json and report.md.
+  --proposer SPEC     who proposes: claude-code[:model] (default claude-code:opus), codex[:model],
+                      anthropic:<m>, openai:<m>, gemini:<m>, openrouter:<vendor/m>, deepseek:<m>,
+                      groq:<m>, mistral:<m>, xai:<m>, together:<m>, local:<m>@<base_url>. A comma
+                      list mixes providers: a step's proposers are assigned round-robin; every
+                      candidate's verdict and report row records its spec. API keys come from the
+                      environment only (see `temper providers`). --model M = claude-code:M.
 """
 import argparse
+import itertools
 import sys
 from pathlib import Path
 
@@ -28,7 +37,8 @@ from . import config, lessons, tree
 from .util import sh
 from .config import Settings
 from .loop import Run
-from .proposer import ClaudeProposer, ReplayProposer
+from . import providers
+from .proposer import ReplayProposer, from_spec
 from .replays import REPLAYS
 from . import searchtest
 
@@ -104,12 +114,34 @@ def gate(a):
         run.close()
 
 
+def proposer_specs(a):
+    """--proposer list (default claude-code:<--model>); --model stays an alias for claude-code."""
+    if a.proposer:
+        specs = [x.strip() for x in a.proposer.split(",") if x.strip()]
+        if a.model:
+            specs = [f"claude-code:{a.model}" if x == "claude-code" else x for x in specs]
+    else:
+        specs = [f"claude-code:{a.model}" if a.model else config.DEFAULT_PROPOSER]
+    for x in specs:
+        sp = providers.parse(x)  # ValueError on a bad spec, before the run starts
+        ok, why = providers.available(sp, network=False)
+        if not ok:
+            raise SystemExit(f"proposer {x} is not available: {why}")
+    return [str(providers.parse(x)) for x in specs]
+
+
 def run_cmd(a):
+    specs = proposer_specs(a)
     s = Settings(max_parallel=a.max_parallel)
     run = Run(f"{a.target}", s, base_rev=a.base_rev, max_cost=a.max_cost)
     try:
-        def make(flavor, j=0):
-            return ClaudeProposer(model=a.model, budget_usd=a.budget, secret_dirs=[run.dir / "secret"])
+        counter = itertools.count()
+
+        def make(flavor, j=0):  # round-robin over the --proposer list, in slot order
+            spec = specs[next(counter) % len(specs)]
+            extra = {"max_turns": a.max_turns} if a.max_turns and providers.parse(spec).kind == "api" else {}
+            return from_spec(spec, budget_usd=a.budget, secret_dirs=[run.dir / "secret"], **extra)
+        run.log("proposers (round-robin): " + ", ".join(specs))
         flavors = a.flavors.split(",")
         if a.mode == "parallel":
             plan = [(a.k, a.max_parallel)] * a.steps
@@ -232,6 +264,28 @@ def workflow_cmd(a):
         print(f"total LLM cost ${sum(r['cost'] for r in res if r):.2f}")
         return 0 if all(res) else 1
 
+def providers_cmd(a):
+    """`temper providers [--check]`: every spec family, whether its key / CLI is there, and prices."""
+    print("Model specs for `temper run --proposer` (comma list = round-robin). Prices: temper/pricing.json, "
+          "USD per million input/output tokens; VERIFY against the provider pricing pages.\n"
+          "Privacy: a proposer sends repository code and the task prompt to the chosen provider.\n")
+    for fam, example, need in providers.families():
+        if fam == "local":
+            ok, why = True, "any OpenAI-compatible server (key optional: LOCAL_API_KEY)"
+        else:
+            sp = providers.parse(example if "<" not in example else f"{fam}:x")
+            ok, why = providers.available(sp, network=False)
+            if ok and a.check and sp.kind == "api":
+                ok, why = providers.available(sp, network=True)
+        print(f"  {'OK ' if ok else '-- '} {fam:12s} {example:40s} {need:19s} {why}")
+        if fam not in ("claude-code", "codex", "local"):
+            for m, e in sorted(providers.priced_models(fam).items()):
+                print(f"        {m:32s} ${e['in']:g} in / ${e['out']:g} out"
+                      + (f", cached ${e['cached_in']:g}" if "cached_in" in e else "") + f"  ({e.get('source', '')})")
+    print("\n  codex: a ChatGPT login reports tokens only (cost $0, labelled cost_basis); claude-code: cost from "
+          "the CLI; local: free; API models missing from pricing.json count as $0 with a warning.")
+    return 0
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="temper", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -253,10 +307,16 @@ def main(argv=None):
     p.add_argument("--max-parallel", type=int, default=Settings.max_parallel, help="concurrent proposers")
     p.add_argument("--max-cost", type=float, default=None, help="USD cap on the summed proposer cost of the run")
     p.add_argument("--flavors", default="invariant,architecture")
-    p.add_argument("--model", default="opus")
+    p.add_argument("--proposer", help="model spec or comma list, assigned round-robin to a step's proposers "
+                   f"(default {config.DEFAULT_PROPOSER}; see `temper providers`)")
+    p.add_argument("--model", default=None, help="alias: --proposer claude-code:MODEL")
+    p.add_argument("--max-turns", type=int, default=None,
+                   help=f"model turns per API proposer (default {config.AGENT_MAX_TURNS})")
     p.add_argument("--budget", type=float, default=5.0, help="USD limit per proposer call")
     p.add_argument("--base-rev", default="HEAD", help="start from this commit / branch (e.g. a previous run)")
     sub.add_parser("clean", help="remove worktrees of finished runs (never live ones)")
+    p = sub.add_parser("providers", help="list proposer model-spec families, availability and pricing")
+    p.add_argument("--check", action="store_true", help="also check each configured endpoint (models list; free)")
     p = sub.add_parser("lessons")
     p.add_argument("--prune", action="store_true")
     add_workflow_parsers(sub)
@@ -271,6 +331,8 @@ def main(argv=None):
         return run_cmd(a)
     if a.cmd == "clean":
         return clean(a)
+    if a.cmd == "providers":
+        return providers_cmd(a)
     if a.prune:
         for f in lessons.prune():
             print("removed", f)

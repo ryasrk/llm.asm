@@ -196,6 +196,74 @@ time, so the two are pipelined.
   contain the near-miss, nothing kept), one restores its starting point (reported as no change, not
   judged).
 
+## Providers / cloud LLMs (providers.py, agent.py)
+
+Any model can be the proposer. `temper run --proposer SPEC` takes a model spec or a comma list;
+the proposers of a step get the specs in turn (round-robin, in slot order), and every candidate's
+`verdict.json` (`proposal.provider`, `model`, `spec`) and report row records which one proposed it.
+The default `claude-code:opus` is the original behaviour; `--model M` is an alias for
+`--proposer claude-code:M`. `temper providers [--check]` lists every family, whether its key or CLI is
+present (`--check`: also a free models-list request to the endpoint) and the pricing table.
+
+```bash
+$PY -m temper providers --check
+$PY -m temper run --target matvec_t2q --proposer codex --k 1 --steps 1 --mode parallel --flavors invariant
+$PY -m temper run --target matvec_t2q --k 2 --mode parallel \
+    --proposer claude-code:opus,codex,openrouter:deepseek/deepseek-chat --budget 3 --max-cost 20
+```
+
+| spec | what runs | key (environment only) |
+|---|---|---|
+| `claude-code[:model]` | Claude Code CLI headless in bwrap (`ClaudeProposer`) | the CLI's login |
+| `codex[:model]` | OpenAI Codex CLI `codex exec --json` in the same bwrap sandbox (`CodexProposer`) | `codex login` (ChatGPT) |
+| `anthropic:<model>` | Messages API, tool use, prompt caching | `ANTHROPIC_API_KEY` |
+| `openai:<model>` | Chat Completions with tools | `OPENAI_API_KEY` |
+| `gemini:<model>` | Google's OpenAI-compatible endpoint | `GEMINI_API_KEY` |
+| `openrouter:<vendor/model>` | OpenRouter (reports the real cost per call) | `OPENROUTER_API_KEY` |
+| `deepseek:` `groq:` `mistral:` `xai:` `together:<model>` | their OpenAI-compatible APIs | `DEEPSEEK_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `TOGETHER_API_KEY` |
+| `local:<model>@<base_url>` | any OpenAI-compatible server: llm.asm's `scripts/server.py`, vLLM, llama.cpp | `LOCAL_API_KEY` (optional) |
+
+`TEMPER_<PROVIDER>_BASE_URL` overrides an endpoint (proxies, tests). Keys are read from the
+environment only, never written or logged, and redacted from every error message; tool subprocesses
+run with secret-looking variables removed from their environment.
+
+**API specs run the agent loop** (`agent.py`, `ApiProposer`): the model gets the same task prompt as
+every other proposer (`proposer.render`) plus tools instead of a shell: `read_file`, `grep`,
+`edit_generator(old, new)` (exact, unique match; the generator is the only editable file),
+`restore_generator`, `run_unit_tests` (regenerate + `test_ptx.py` under `flock -s`), `run_bench`
+(the prompt's A/B command under the exclusive `flock`), `write_notes`, `finish`. The loop runs in the
+Temper process (it needs the network); every path is resolved and must stay inside the candidate
+worktree, and the GPU tools run in bwrap with a read-only root, the worktree writable, a private
+`/tmp` and no network. Limits: the granted budget (from `--budget` / `--max-cost`), `--max-turns`
+(default 60), tool output truncated to 12k characters. The transcript is `cand/<id>/proposer.log`.
+
+**Errors.** 429 / 5xx / timeouts are retried with exponential backoff (`Retry-After` honoured).
+401 / 403 / 402 and exhausted quota are fatal: the proposal is not judged and the run halts like on a
+usage limit. Codex errors that mention a usage limit or authentication are fatal too.
+
+**Cost.** `temper/pricing.json` holds USD per million input / output / cached tokens for common
+models. *Verify these numbers against the provider pricing pages* before relying on a run's cost:
+the Anthropic rows come from Anthropic's model table, most others were entered from memory and are
+marked so. A model missing from the table counts as $0 with a warning, so `--max-cost` cannot stop
+it (only `--max-turns` does). `local:` is always free. OpenRouter's reported cost wins over the
+table. Codex with a ChatGPT login reports tokens but no price: its `cost_usd` is 0 and the proposal
+says `cost_basis: chatgpt-login: tokens only, no price`.
+
+**Codex sandbox.** Codex runs with `--dangerously-bypass-approvals-and-sandbox` inside bwrap: bwrap
+is the confinement (read-only filesystem except the worktree, its gitdir, `~/.codex` and the GPU
+lock; the run's secret dirs hidden), exactly as Claude Code runs with `bypassPermissions`. Codex's
+own Linux sandbox would have to nest inside bwrap and would block the GPU devices and the shared lock
+file outside the workspace. `--ephemeral` keeps the attempts out of the user's Codex history.
+
+**Privacy.** A proposer sends repository code (the generator, any file it reads) and the task prompt
+(architecture pack, lessons, timings) to the chosen provider. Use `local:` to keep everything on
+the machine.
+
+Tests: `$PY -m temper.test_providers` (mock Anthropic / OpenAI servers: agent loop, cost
+accounting, budget stop, max turns, path confinement, 401 fatal, 429 retry, key redaction, the bwrap
+tool sandbox), `--gpu` (real unit tests through the sandbox), `--live-local` (llm.asm's
+`scripts/server.py` with the CPU build and SmolLM2-135M as a `local:` provider).
+
 ## Results log
 
 - **Run 1** (2026-11-29, `matvec_t2q`, Claude Opus, 2 candidates, $0.98): the architecture candidate
