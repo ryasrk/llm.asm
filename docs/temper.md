@@ -9,6 +9,7 @@ The name comes from tempering steel: heat, test, keep only what holds.
 
 ```bash
 PY=~/LLM/.venv/bin/python
+$PY -m temper chat --target matmul_t2q_mma3      # interactive agent: you steer it, /judge runs every gate, /keep is yours
 $PY -m temper tui                           # terminal UI: runs, live logs, GPU temp, job lock; start / stop / promote
 $PY -m temper selftest                      # verify the harness itself with replays (no LLM, ~25 min)
 $PY -m temper gate                          # judge your working-copy scripts/gen_t2_ptx.py vs HEAD

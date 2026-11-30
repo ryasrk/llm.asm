@@ -290,6 +290,10 @@ def providers_cmd(a):
 
 
 def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args[:1] == ["chat"]:   # interactive agent session; its own argument parser
+        from . import chat
+        return chat.main(args[1:])
     ap = argparse.ArgumentParser(prog="temper", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("selftest")
@@ -317,6 +321,8 @@ def main(argv=None):
     p.add_argument("--budget", type=float, default=5.0, help="USD limit per proposer call")
     p.add_argument("--base-rev", default="HEAD", help="start from this commit / branch (e.g. a previous run)")
     sub.add_parser("clean", help="remove worktrees of finished runs (never live ones)")
+    sub.add_parser("chat", help="interactive agent session: steer a Claude Code kernel agent, /judge, /keep "
+                   "(see `temper chat --help`)", add_help=False)
     sub.add_parser("tui", help="terminal UI: live runs, GPU temperature, logs; start runs / self-tests / promotes")
     p = sub.add_parser("providers", help="list proposer model-spec families, availability and pricing")
     p.add_argument("--check", action="store_true", help="also check each configured endpoint (models list; free)")
