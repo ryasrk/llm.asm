@@ -215,7 +215,7 @@ def add_workflow_parsers(sub):
                        "local branch promote/<run-id> (+ a commit with the include and a ROADMAP progress line). "
                        "Never merges, never pushes. Evidence: <run>/promotion.json.")
     p.add_argument("run")
-    p.add_argument("--onto", default="temper-dev", help="base revision (default: temper-dev)")
+    p.add_argument("--onto", default="main", help="base revision (default: main, where inference changes live)")
     p.add_argument("--yes", action="store_true", help="execute (without it: show the plan and stop)")
     p.add_argument("--allow-preexisting", action="store_true",
                    help="tolerate regress failures that fail on --onto itself too (default: everything must pass)")

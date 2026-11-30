@@ -134,20 +134,20 @@ def test_promote_plan():
     if not (config.RUNS / WIN_RUN).exists():
         print("  (winning run not present: skipped)")
         return
-    p = w.plan_promote(WIN_RUN, "temper-dev")
+    p = w.plan_promote(WIN_RUN, "main")
     todo = [e for e in p["commits"] if not e.get("skip")]
     already = [e for e in p["commits"] if str(e.get("skip", "")).startswith("already in")]
     check("plan finds the kept commit 72815af", any(e["commit"].startswith("72815af") for e in p["commits"]),
           p["commits"])
     if todo:
-        check("it applies cleanly onto temper-dev", all(e.get("applies") for e in todo), todo)
+        check("it applies cleanly onto main", all(e.get("applies") for e in todo), todo)
         check("run evidence attached", todo[0].get("run_evidence", {}).get("class") == "exact")
     else:
-        check("already promoted into temper-dev", bool(already))
+        check("already promoted into main", bool(already))
     other = [x for x in p["problems"] if "already exists" not in x and "nothing to promote" not in x]
     check("no unexpected problems", not other, p["problems"])
     check("target branch name", p["promote_branch"] == f"promote/{WIN_RUN}")
-    missing = w.plan_promote("20261129-173519-matvec_t2q", "temper-dev")
+    missing = w.plan_promote("20261129-173519-matvec_t2q", "main")
     check("run without a branch is refused", any("does not exist" in x for x in missing["problems"]))
 
 

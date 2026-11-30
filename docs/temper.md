@@ -57,7 +57,7 @@ the lesson files the run wrote.
 
 **promote RUN [--onto REV] [--yes]** is the human-approved path from `temper/<run>` to a local
 `promote/<run>` branch. The plan (no `--yes`) lists the kept commits not yet in REV (default
-`temper-dev`) and checks with `git merge-tree` that they apply. With `--yes`: a fresh worktree of REV
+`main`) and checks with `git merge-tree` that they apply. With `--yes`: a fresh worktree of REV
 (`<run>/promote/ws`), `cherry-pick -x` of every kept commit, scope check, then the full judge against
 REV's generator (`Judge.evaluate` + `confirm`: every gate, kernel A/B with replication, end-to-end
 A/B, 120-prompt identity or KL). One deviation from a run's decision: the judge replicates kernel

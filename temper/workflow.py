@@ -455,7 +455,7 @@ def _run_dir(run_id):
     return d
 
 
-def plan_promote(run_id, onto="temper-dev"):
+def plan_promote(run_id, onto="main"):
     """What promote would do: which kept commits, onto which base, whether they apply cleanly
     (checked with git merge-tree, no worktree), whether they are already in the base."""
     d = _run_dir(run_id)
@@ -542,7 +542,7 @@ def _roadmap_line(p, v, regress_line, todo):
             + ", ".join(f"`{e['commit'][:7]}`" for e in todo) + ").")
 
 
-def promote(run_id, onto="temper-dev", yes=False, settings=None, allow_preexisting=False):
+def promote(run_id, onto="main", yes=False, settings=None, allow_preexisting=False):
     from .config import Settings
     from .judge import Judge
     p = plan_promote(run_id, onto)
