@@ -64,6 +64,23 @@ produced is rejected (a plain event log is kept instead). Long API conversations
 the memory, and it carries over when you switch models or continue with `-c`. The local llm.asm
 model can do it; its calls take the GPU lock.
 
+## Recommended local model: Ternary Bonsai 2.5 27B
+
+PrismML's ternary build of Qwen3.8-27B (1.76 bits per weight, 6.2 GB) runs entirely on the 8 GB
+RTX 5060 through PrismML's llama.cpp fork with MTP speculative decoding
+(`local/serve-bonsai-27b.sh`: 8K context, 8-bit KV cache, 128-token prompt micro-batch; the
+stock settings run out of memory). Measured 2026-12-01: answers at ~50-78 tok/s, prompts at
+~500 tok/s, 7.5 GB peak; it answers general questions well (greetings in the user's language,
+the quantum-physics check) and did the read -> edit -> run-and-verify bug fix in asmcode in 8 s.
+
+```bash
+asmcode/local/serve-bonsai-27b.sh          # OpenAI API on :8090 (NO_MTP=1: 34 tok/s, 6.3 GB)
+asmcode --model bonsai:bonsai-2.5-27b      # after /provider > add: name bonsai, URL http://127.0.0.1:8090/v1
+```
+
+llm.asm cannot run it natively yet (Gated DeltaNet hybrid attention, 128-group ternary weights
+with a Hadamard rotation, MTP head); that is the planned next engine target.
+
 Measured on Ternary-Bonsai-1.7B (2026-11-30): as a memory model it invented experiments until the
 grounding check was added, and still writes unfounded prose; as the main agent it does not use tools
 reliably. Use a stronger model for both until a better local model runs on llm.asm.
