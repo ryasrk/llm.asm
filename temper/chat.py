@@ -211,13 +211,28 @@ def is_local(spec):
 
 # ---------------------------------------------------------------- model / provider menus
 
-def pick_model(logdir=None, purpose="main", allow_cli=True):
+CLI_MODELS = {"claude-code": ["claude-code:opus", "claude-code:sonnet", "claude-code:haiku"],
+              "codex": ["codex", "codex:<type a model>"]}
+
+
+def synced_clis(clis=("claude-code", "codex")):
+    """Agent CLIs that are installed and logged in -> {name: reason}."""
+    out = {}
+    for c in clis:
+        ok, why = providers.available(c, network=False)
+        if ok:
+            out[c] = why
+    return out
+
+
+def pick_model(logdir=None, purpose="main", allow_cli=True, clis=("claude-code",)):
     """Interactive model choice -> spec string or None."""
     usable = providers.usable_providers()
     opts = [f"{p}  (fetch its model list)" for p in usable]
     opts.append("local llm.asm model (starts scripts/server.py on the GPU if needed)")
-    if allow_cli and shutil.which("claude"):
-        opts += ["claude-code:opus", "claude-code:sonnet"]
+    if allow_cli:
+        for c in synced_clis(clis):
+            opts += [f"{m}  (synced: your {c} login)" for m in CLI_MODELS[c]]
     opts += ["type a model spec", "add a provider first (/provider)"]
     if not usable:
         print(f"  {YEL}no API provider configured yet: add one (custom OpenAI-compatible URL + key) or set a key{RST}")
@@ -225,15 +240,19 @@ def pick_model(logdir=None, purpose="main", allow_cli=True):
     if c is None:
         return None
     if c.startswith("add a provider"):
-        provider_menu()
-        return pick_model(logdir, purpose, allow_cli)
+        got = provider_menu(clis if allow_cli else ())
+        return got or pick_model(logdir, purpose, allow_cli, clis)
     if c == "type a model spec":
         return ask("spec (e.g. openrouter:qwen/qwen3-coder, mylab:my-model, local:m@http://host:8080/v1)") or None
     if c.startswith("local llm.asm"):
         mid = LocalServer.ensure(logdir or config.RUNS)
         return f"local:{mid}@{LOCAL_URL}" if mid else None
-    if c.startswith("claude-code:"):
-        return c
+    if "(synced:" in c:
+        spec = c.split()[0]
+        if spec == "codex:<type":
+            m = ask("codex model (e.g. gpt-5-codex)")
+            return f"codex:{m}" if m else None
+        return spec
     prov = c.split()[0]
     try:
         ids = providers.list_models(prov)
@@ -249,11 +268,27 @@ def pick_model(logdir=None, purpose="main", allow_cli=True):
     return f"{prov}:{m}" if m else None
 
 
-def provider_menu():
-    c = choose("providers", ["add a custom OpenAI-compatible provider (base URL + API key)",
-                             "set the API key of a built-in provider", "remove a custom provider", "list providers"])
+def provider_menu(clis=("claude-code", "codex")):
+    """Returns a model spec when the user synced a CLI and picked its model, else None."""
+    items = ["add a custom OpenAI-compatible provider (base URL + API key)",
+             "set the API key of a built-in provider", "remove a custom provider", "list providers"]
+    if clis:
+        items.insert(0, "sync a logged-in agent CLI (" + " / ".join(clis) + ")")
+    c = choose("providers", items)
     if c is None:
-        return
+        return None
+    if c.startswith("sync"):
+        found = synced_clis(clis)
+        for cli in clis:
+            ok = cli in found
+            print(f"   {GRN + 'synced ' if ok else DIM + 'missing'}{RST} {cli:12s} {DIM}"
+                  f"{found.get(cli) or 'not installed or not logged in (run: ' + cli.split('-')[0] + ' login)'}{RST}")
+        models = [m for cli in found for m in CLI_MODELS[cli]]
+        m = choose("use one as the main model now? (empty = no)", models)
+        if m == "codex:<type a model>":
+            t = ask("codex model (e.g. gpt-5-codex)")
+            return f"codex:{t}" if t else None
+        return m
     if c.startswith("add"):
         name = ask("name (used as <name>:<model>)")
         url = ask("base URL (e.g. https://api.example.com/v1)")
@@ -743,6 +778,28 @@ class Session:
               + (f" on {self.run.branch}; promote: temper promote {self.run.id}" if kept else ""))
 
 
+TARGET_INFO = {
+    "matmul_t2q_mma3": "prefill matmul (tensor cores) · one win kept (x1.03); ~29% of int8 peak",
+    "matmul_t2q_glu": "prefill fused gate/up + SiLU matmul · never searched",
+    "attn_prefill_tcq": "prefill attention, FP32 KV (FA2 tensor cores) · never searched",
+    "attn_prefill_tcq8": "prefill attention, int8 KV · never searched",
+    "matvec_t2q": "decode matvec · ~26 attempts, near the DRAM limit (little headroom)",
+}
+
+
+def pick_target():
+    from .judge import AFFECTS
+    names = list(AFFECTS)
+    lessons_dir = config.LESSONS
+    rows = []
+    for k in names:
+        slug = k.replace("_", "-")
+        n = sum(1 for f in lessons_dir.glob("*.md") if slug in f.name) if lessons_dir.exists() else 0
+        rows.append(f"{k:18s} {DIM}{TARGET_INFO.get(k, '')} · {n} lessons{RST}")
+    c = choose("which kernel? (Temper can judge these)", rows)
+    return c.split()[0] if c else None
+
+
 HELP = f"""{B}commands{RST}  /model [SPEC]  /provider  /memory [on|off|model|local]  /judge  /keep  /diff  /reset
           /cost  /status  /help  /quit      anything else goes to the agent; Ctrl-C stops its turn"""
 
@@ -750,7 +807,7 @@ HELP = f"""{B}commands{RST}  /model [SPEC]  /provider  /memory [on|off|model|loc
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="temper chat", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--target", default="matmul_t2q_mma3")
+    ap.add_argument("--target", help="kernel to optimize (default: ask)")
     ap.add_argument("--model", help="main model spec (default: the last one used; asks if none)")
     ap.add_argument("--memory", help="memory model spec (turns memory on)")
     ap.add_argument("--no-memory", action="store_true")
@@ -761,6 +818,10 @@ def main(argv=None):
     if not shutil.which("bwrap"):
         print("needs bwrap on PATH (the agent's sandbox)")
         return 2
+    if not a.target:
+        a.target = pick_target()
+        if not a.target:
+            return 1
     p = prefs()
     main_spec = a.model or p.get("main")
     if not main_spec:
@@ -811,7 +872,11 @@ def main(argv=None):
                 else:
                     print(f"  main model: {s.main}")
             elif cmd == "/provider":
-                provider_menu()
+                spec = provider_menu(("claude-code",))   # the kernel chat drives Claude Code only among CLIs
+                if spec:
+                    s.set_main(spec, s.brain)
+                    save_prefs(main=spec)
+                    print(f"  main model: {spec}")
             elif cmd == "/memory":
                 s.memory_cmd(arg)
             elif cmd == "/judge":
