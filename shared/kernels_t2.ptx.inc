@@ -12327,8 +12327,19 @@ QQ_QS:
     shr.u32         %r26, %r11, 3;
     mul.wide.u32    %rd20, %r24, %r26;
     add.u64         %rd20, %rd3, %rd20;         // token scales src (+ stage*16)
-    mul.wide.u32    %rd21, %r21, 4;
-    add.u64         %rd21, %rd7, %rd21;         // sXs[tok] (fac: sXs[kb][tok])
+
+    and.b32         %r26, %r21, 0xE0;
+    shr.u32         %r24, %r21, 1;
+    and.b32         %r24, %r24, 3;
+    shl.b32         %r24, %r24, 3;
+    add.u32         %r26, %r26, %r24;           // 32wn + 8t
+    shr.u32         %r24, %r21, 2;
+    and.b32         %r24, %r24, 6;
+    add.u32         %r26, %r26, %r24;           // + 2j
+    and.b32         %r24, %r21, 1;
+    add.u32         %r26, %r26, %r24;           // + e
+    mul.wide.u32    %rd21, %r26, 4;
+    add.u64         %rd21, %rd7, %rd21;         // sXs[tok] (fac: sXs[kb][perm(tok)])
     add.u32         %r27, %r1, 0;
     shr.u32         %r28, %r27, 3;
     and.b32         %r29, %r27, 7;
@@ -12414,7 +12425,7 @@ QQ_QS:
     mul.wide.u32    %rd42, %r36, 4;
     add.u64         %rd42, %rd6, %rd42;         // sWs[row g of wm]
     shl.b32         %r37, %r7, 5;
-    shl.b32         %r38, %r5, 1;
+    shl.b32         %r38, %r5, 3;
     add.u32         %r37, %r37, %r38;
     mul.wide.u32    %rd43, %r37, 4;
     add.u64         %rd43, %rd7, %rd43;         // sXs[col 2t of wn]
@@ -12601,10 +12612,8 @@ matmul_t2q_mma3_NOPF:
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia20, %ia21, %ia22, %ia23}, {%fa4, %fa5, %fa6, %fa7}, {%fb2, %fb3}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia24, %ia25, %ia26, %ia27}, {%fa4, %fa5, %fa6, %fa7}, {%fb4, %fb5}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia28, %ia29, %ia30, %ia31}, {%fa4, %fa5, %fa6, %fa7}, {%fb6, %fb7}, {%r39, %r39, %r39, %r39};
-    ld.shared.v2.f32 {%xsf0, %xsf1}, [%rd43+0];
-    ld.shared.v2.f32 {%xsf2, %xsf3}, [%rd43+32];
-    ld.shared.v2.f32 {%xsf4, %xsf5}, [%rd43+64];
-    ld.shared.v2.f32 {%xsf6, %xsf7}, [%rd43+96];
+    ld.shared.v4.f32 {%xsf0, %xsf1, %xsf2, %xsf3}, [%rd43+0];
+    ld.shared.v4.f32 {%xsf4, %xsf5, %xsf6, %xsf7}, [%rd43+16];
     mov.b32         %f4, %ia0;
     sub.f32         %f4, %f4, 0f4B400000;
     mul.f32         %gacc0, %f4, %xsf0;
@@ -12713,10 +12722,8 @@ matmul_t2q_mma3_NOPF:
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia20, %ia21, %ia22, %ia23}, {%fa4, %fa5, %fa6, %fa7}, {%fb2, %fb3}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia24, %ia25, %ia26, %ia27}, {%fa4, %fa5, %fa6, %fa7}, {%fb4, %fb5}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia28, %ia29, %ia30, %ia31}, {%fa4, %fa5, %fa6, %fa7}, {%fb6, %fb7}, {%r39, %r39, %r39, %r39};
-    ld.shared.v2.f32 {%xsf0, %xsf1}, [%rd43+512];
-    ld.shared.v2.f32 {%xsf2, %xsf3}, [%rd43+544];
-    ld.shared.v2.f32 {%xsf4, %xsf5}, [%rd43+576];
-    ld.shared.v2.f32 {%xsf6, %xsf7}, [%rd43+608];
+    ld.shared.v4.f32 {%xsf0, %xsf1, %xsf2, %xsf3}, [%rd43+512];
+    ld.shared.v4.f32 {%xsf4, %xsf5, %xsf6, %xsf7}, [%rd43+528];
     mov.b32         %f4, %ia0;
     sub.f32         %f4, %f4, 0f4B400000;
     fma.rn.f32      %gacc0, %f4, %xsf0, %gacc0;
@@ -12825,10 +12832,8 @@ matmul_t2q_mma3_NOPF:
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia20, %ia21, %ia22, %ia23}, {%fa4, %fa5, %fa6, %fa7}, {%fb2, %fb3}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia24, %ia25, %ia26, %ia27}, {%fa4, %fa5, %fa6, %fa7}, {%fb4, %fb5}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia28, %ia29, %ia30, %ia31}, {%fa4, %fa5, %fa6, %fa7}, {%fb6, %fb7}, {%r39, %r39, %r39, %r39};
-    ld.shared.v2.f32 {%xsf0, %xsf1}, [%rd43+1024];
-    ld.shared.v2.f32 {%xsf2, %xsf3}, [%rd43+1056];
-    ld.shared.v2.f32 {%xsf4, %xsf5}, [%rd43+1088];
-    ld.shared.v2.f32 {%xsf6, %xsf7}, [%rd43+1120];
+    ld.shared.v4.f32 {%xsf0, %xsf1, %xsf2, %xsf3}, [%rd43+1024];
+    ld.shared.v4.f32 {%xsf4, %xsf5, %xsf6, %xsf7}, [%rd43+1040];
     mov.b32         %f4, %ia0;
     sub.f32         %f4, %f4, 0f4B400000;
     fma.rn.f32      %gacc0, %f4, %xsf0, %gacc0;
@@ -12937,10 +12942,8 @@ matmul_t2q_mma3_NOPF:
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia20, %ia21, %ia22, %ia23}, {%fa4, %fa5, %fa6, %fa7}, {%fb2, %fb3}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia24, %ia25, %ia26, %ia27}, {%fa4, %fa5, %fa6, %fa7}, {%fb4, %fb5}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia28, %ia29, %ia30, %ia31}, {%fa4, %fa5, %fa6, %fa7}, {%fb6, %fb7}, {%r39, %r39, %r39, %r39};
-    ld.shared.v2.f32 {%xsf0, %xsf1}, [%rd43+1536];
-    ld.shared.v2.f32 {%xsf2, %xsf3}, [%rd43+1568];
-    ld.shared.v2.f32 {%xsf4, %xsf5}, [%rd43+1600];
-    ld.shared.v2.f32 {%xsf6, %xsf7}, [%rd43+1632];
+    ld.shared.v4.f32 {%xsf0, %xsf1, %xsf2, %xsf3}, [%rd43+1536];
+    ld.shared.v4.f32 {%xsf4, %xsf5, %xsf6, %xsf7}, [%rd43+1552];
     mov.b32         %f4, %ia0;
     sub.f32         %f4, %f4, 0f4B400000;
     fma.rn.f32      %gacc0, %f4, %xsf0, %gacc0;
@@ -13921,8 +13924,19 @@ matmul_t2q_mma3_NOPF:
     shr.u32         %r26, %r11, 3;
     mul.wide.u32    %rd20, %r24, %r26;
     add.u64         %rd20, %rd3, %rd20;         // token scales src (+ stage*16)
-    mul.wide.u32    %rd21, %r21, 4;
-    add.u64         %rd21, %rd7, %rd21;         // sXs[tok] (fac: sXs[kb][tok])
+
+    and.b32         %r26, %r21, 0xE0;
+    shr.u32         %r24, %r21, 1;
+    and.b32         %r24, %r24, 3;
+    shl.b32         %r24, %r24, 3;
+    add.u32         %r26, %r26, %r24;           // 32wn + 8t
+    shr.u32         %r24, %r21, 2;
+    and.b32         %r24, %r24, 6;
+    add.u32         %r26, %r26, %r24;           // + 2j
+    and.b32         %r24, %r21, 1;
+    add.u32         %r26, %r26, %r24;           // + e
+    mul.wide.u32    %rd21, %r26, 4;
+    add.u64         %rd21, %rd7, %rd21;         // sXs[tok] (fac: sXs[kb][perm(tok)])
     add.u32         %r27, %r1, 0;
     shr.u32         %r28, %r27, 3;
     and.b32         %r29, %r27, 7;
@@ -14008,7 +14022,7 @@ matmul_t2q_mma3_NOPF:
     mul.wide.u32    %rd42, %r36, 4;
     add.u64         %rd42, %rd6, %rd42;         // sWs[row g of wm]
     shl.b32         %r37, %r7, 5;
-    shl.b32         %r38, %r5, 1;
+    shl.b32         %r38, %r5, 3;
     add.u32         %r37, %r37, %r38;
     mul.wide.u32    %rd43, %r37, 4;
     add.u64         %rd43, %rd7, %rd43;         // sXs[col 2t of wn]
@@ -14195,10 +14209,8 @@ matmul_t2q_glu_NOPF:
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia20, %ia21, %ia22, %ia23}, {%fa4, %fa5, %fa6, %fa7}, {%fb2, %fb3}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia24, %ia25, %ia26, %ia27}, {%fa4, %fa5, %fa6, %fa7}, {%fb4, %fb5}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia28, %ia29, %ia30, %ia31}, {%fa4, %fa5, %fa6, %fa7}, {%fb6, %fb7}, {%r39, %r39, %r39, %r39};
-    ld.shared.v2.f32 {%xsf0, %xsf1}, [%rd43+0];
-    ld.shared.v2.f32 {%xsf2, %xsf3}, [%rd43+32];
-    ld.shared.v2.f32 {%xsf4, %xsf5}, [%rd43+64];
-    ld.shared.v2.f32 {%xsf6, %xsf7}, [%rd43+96];
+    ld.shared.v4.f32 {%xsf0, %xsf1, %xsf2, %xsf3}, [%rd43+0];
+    ld.shared.v4.f32 {%xsf4, %xsf5, %xsf6, %xsf7}, [%rd43+16];
     mov.b32         %f4, %ia0;
     sub.f32         %f4, %f4, 0f4B400000;
     mul.f32         %gacc0, %f4, %xsf0;
@@ -14307,10 +14319,8 @@ matmul_t2q_glu_NOPF:
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia20, %ia21, %ia22, %ia23}, {%fa4, %fa5, %fa6, %fa7}, {%fb2, %fb3}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia24, %ia25, %ia26, %ia27}, {%fa4, %fa5, %fa6, %fa7}, {%fb4, %fb5}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia28, %ia29, %ia30, %ia31}, {%fa4, %fa5, %fa6, %fa7}, {%fb6, %fb7}, {%r39, %r39, %r39, %r39};
-    ld.shared.v2.f32 {%xsf0, %xsf1}, [%rd43+512];
-    ld.shared.v2.f32 {%xsf2, %xsf3}, [%rd43+544];
-    ld.shared.v2.f32 {%xsf4, %xsf5}, [%rd43+576];
-    ld.shared.v2.f32 {%xsf6, %xsf7}, [%rd43+608];
+    ld.shared.v4.f32 {%xsf0, %xsf1, %xsf2, %xsf3}, [%rd43+512];
+    ld.shared.v4.f32 {%xsf4, %xsf5, %xsf6, %xsf7}, [%rd43+528];
     mov.b32         %f4, %ia0;
     sub.f32         %f4, %f4, 0f4B400000;
     fma.rn.f32      %gacc0, %f4, %xsf0, %gacc0;
@@ -14419,10 +14429,8 @@ matmul_t2q_glu_NOPF:
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia20, %ia21, %ia22, %ia23}, {%fa4, %fa5, %fa6, %fa7}, {%fb2, %fb3}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia24, %ia25, %ia26, %ia27}, {%fa4, %fa5, %fa6, %fa7}, {%fb4, %fb5}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia28, %ia29, %ia30, %ia31}, {%fa4, %fa5, %fa6, %fa7}, {%fb6, %fb7}, {%r39, %r39, %r39, %r39};
-    ld.shared.v2.f32 {%xsf0, %xsf1}, [%rd43+1024];
-    ld.shared.v2.f32 {%xsf2, %xsf3}, [%rd43+1056];
-    ld.shared.v2.f32 {%xsf4, %xsf5}, [%rd43+1088];
-    ld.shared.v2.f32 {%xsf6, %xsf7}, [%rd43+1120];
+    ld.shared.v4.f32 {%xsf0, %xsf1, %xsf2, %xsf3}, [%rd43+1024];
+    ld.shared.v4.f32 {%xsf4, %xsf5, %xsf6, %xsf7}, [%rd43+1040];
     mov.b32         %f4, %ia0;
     sub.f32         %f4, %f4, 0f4B400000;
     fma.rn.f32      %gacc0, %f4, %xsf0, %gacc0;
@@ -14531,10 +14539,8 @@ matmul_t2q_glu_NOPF:
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia20, %ia21, %ia22, %ia23}, {%fa4, %fa5, %fa6, %fa7}, {%fb2, %fb3}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia24, %ia25, %ia26, %ia27}, {%fa4, %fa5, %fa6, %fa7}, {%fb4, %fb5}, {%r39, %r39, %r39, %r39};
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%ia28, %ia29, %ia30, %ia31}, {%fa4, %fa5, %fa6, %fa7}, {%fb6, %fb7}, {%r39, %r39, %r39, %r39};
-    ld.shared.v2.f32 {%xsf0, %xsf1}, [%rd43+1536];
-    ld.shared.v2.f32 {%xsf2, %xsf3}, [%rd43+1568];
-    ld.shared.v2.f32 {%xsf4, %xsf5}, [%rd43+1600];
-    ld.shared.v2.f32 {%xsf6, %xsf7}, [%rd43+1632];
+    ld.shared.v4.f32 {%xsf0, %xsf1, %xsf2, %xsf3}, [%rd43+1536];
+    ld.shared.v4.f32 {%xsf4, %xsf5, %xsf6, %xsf7}, [%rd43+1552];
     mov.b32         %f4, %ia0;
     sub.f32         %f4, %f4, 0f4B400000;
     fma.rn.f32      %gacc0, %f4, %xsf0, %gacc0;

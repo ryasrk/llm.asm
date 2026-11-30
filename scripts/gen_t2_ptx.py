@@ -1833,8 +1833,22 @@ def matmul_t2q_mma3(name, WM=4, WN=2, abl="", g32=False, fac=False, glu=False):
     shr.u32         %r26, %r11, 3;
     mul.wide.u32    %rd20, %r24, %r26;
     add.u64         %rd20, %rd3, %rd20;         // token scales src (+ stage*16)
-    mul.wide.u32    %rd21, %r21, {4 if fac else 4*NS};
-    add.u64         %rd21, %rd7, %rd21;         // sXs[tok] (fac: sXs[kb][tok])""")
+""")
+    if fac:  # sXs[kb][perm(tok)]: a lane's 8 tokens 32wn+8j+2t+e at 32wn+8t+2j+e (2 ld.shared.v4)
+        a(f"""    and.b32         %r26, %r21, 0xE0;
+    shr.u32         %r24, %r21, 1;
+    and.b32         %r24, %r24, 3;
+    shl.b32         %r24, %r24, 3;
+    add.u32         %r26, %r26, %r24;           // 32wn + 8t
+    shr.u32         %r24, %r21, 2;
+    and.b32         %r24, %r24, 6;
+    add.u32         %r26, %r26, %r24;           // + 2j
+    and.b32         %r24, %r21, 1;
+    add.u32         %r26, %r26, %r24;           // + e
+    mul.wide.u32    %rd21, %r26, 4;""")
+    else:
+        a(f"""    mul.wide.u32    %rd21, %r21, {4*NS};""")
+    a(f"""    add.u64         %rd21, %rd7, %rd21;         // sXs[tok] (fac: sXs[kb][perm(tok)])""")
     for u in range(UB):
         a(f"""    add.u32         %r27, %r1, {u*NT};
     shr.u32         %r28, %r27, 3;
@@ -1879,7 +1893,7 @@ def matmul_t2q_mma3(name, WM=4, WN=2, abl="", g32=False, fac=False, glu=False):
     mul.wide.u32    %rd42, %r36, {4*NWS};
     add.u64         %rd42, %rd6, %rd42;         // sWs[row g of wm]
     shl.b32         %r37, %r7, 5;
-    shl.b32         %r38, %r5, 1;
+    shl.b32         %r38, %r5, {3 if fac else 1};
     add.u32         %r37, %r37, %r38;
     mul.wide.u32    %rd43, %r37, {4 if fac else 4*NS};
     add.u64         %rd43, %rd7, %rd43;         // sXs[col 2t of wn]
@@ -1945,8 +1959,8 @@ def matmul_t2q_mma3(name, WM=4, WN=2, abl="", g32=False, fac=False, glu=False):
             a(f"    st.shared.v4.u32 [%rd{30+u}], {{%pq{4*u}, %pq{4*u+1}, %pq{4*u+2}, %pq{4*u+3}}};")
 
     def epilogue_fac(kb):
-        for j in range(4):
-            a(f"    ld.shared.v2.f32 {{%xsf{2*j}, %xsf{2*j+1}}}, [%rd43+{kb*TN*4 + (j*8)*4}];")
+        for h in range(2):
+            a(f"    ld.shared.v4.f32 {{%xsf{4*h}, %xsf{4*h+1}, %xsf{4*h+2}, %xsf{4*h+3}}}, [%rd43+{kb*TN*4 + h*16}];")
         for i in range(2):
             for j in range(4):
                 for e in range(4):

@@ -77,8 +77,11 @@ reason goes in the commit message.
 - Shared directories (`~/LLM/temper-runs`, worktrees) may belong to another live process or agent:
   clean up only what you own (`python -m temper clean` skips live runs). A blanket cleanup loop
   once deleted a parallel agent's running self-test.
-- GPU: correctness work takes the lock shared (`flock -s ~/LLM/.gpu.lock cmd`), timing takes it
-  exclusive (`flock ~/LLM/.gpu.lock cmd`), or the measurements are wrong.
+- GPU: every GPU command runs under `flock ~/LLM/.gpu.lock cmd` (exclusive), one at a time and never
+  in the background. Timing needs an idle GPU or the measurements are wrong, and this laptop GPU
+  overheats under overlapping jobs (74 °C / 99 % for hours on 2026-11-29). Only one heavy job (a
+  Temper run, self-test, promote, long eval) at a time; Temper enforces this itself (job lock,
+  thermal guard: `docs/temper.md` on the `harness` branch).
 
 ## 6. Git and docs
 
