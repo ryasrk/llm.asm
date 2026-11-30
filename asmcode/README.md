@@ -78,6 +78,18 @@ asmcode/local/serve-bonsai-27b.sh          # OpenAI API on :8090 (NO_MTP=1: 34 t
 asmcode --model bonsai:bonsai-2.5-27b      # after /provider > add: name bonsai, URL http://127.0.0.1:8090/v1
 ```
 
+Context that fits in 8 GB (filled with real text; the model is trained for 262,144 tokens):
+
+| launch | context | peak GPU | answers at full context |
+|---|---:|---:|---:|
+| default (MTP, q8 KV), `CTX=16384` | 16K | 7.85 GB | 21 tok/s |
+| `CTX=32768 KV=q4_0` (MTP) | 32K | 7.87 GB | 32 tok/s |
+| `CTX=65536 KV=q4_0 NO_MTP=1` | 64K | 7.68 GB | 22 tok/s |
+| `CTX=81920 KV=q4_0 NO_MTP=1` (ceiling) | 80K | 7.89 GB | 24 tok/s; reading 81K tokens takes 200 s |
+
+Only 16 of the 64 layers keep a KV cache (the other 48 are Gated DeltaNet with a fixed ~150 MB
+state), so a token costs ~37 KB at q8 / ~20 KB at q4.
+
 llm.asm cannot run it natively yet (Gated DeltaNet hybrid attention, 128-group ternary weights
 with a Hadamard rotation, MTP head); that is the planned next engine target.
 
