@@ -317,6 +317,7 @@ def main(argv=None):
     p.add_argument("--budget", type=float, default=5.0, help="USD limit per proposer call")
     p.add_argument("--base-rev", default="HEAD", help="start from this commit / branch (e.g. a previous run)")
     sub.add_parser("clean", help="remove worktrees of finished runs (never live ones)")
+    sub.add_parser("tui", help="terminal UI: live runs, GPU temperature, logs; start runs / self-tests / promotes")
     p = sub.add_parser("providers", help="list proposer model-spec families, availability and pricing")
     p.add_argument("--check", action="store_true", help="also check each configured endpoint (models list; free)")
     p = sub.add_parser("lessons")
@@ -332,6 +333,9 @@ def main(argv=None):
         what = f"temper {a.cmd}" + (f" --target {a.target}" if a.cmd == "run" else "")
         with job_lock(what):
             return {"selftest": selftest, "gate": gate, "run": run_cmd}[a.cmd](a)
+    if a.cmd == "tui":
+        from . import tui
+        return tui.main()
     if a.cmd == "clean":
         return clean(a)
     if a.cmd == "providers":
