@@ -1,0 +1,1 @@
+Start your Socket & Protocol Matrix verification inside the KVM guest. Confirm `:19998` ALLOW vs `:19999` DENY (`-EPERM`) across IPv4/IPv6 UDP/TCP (`connect`, `sendto`, `sendmsg`, `sendmmsg`, `AF_UNSPEC`, short 24-byte IPv6, `::ffff:127.0.0.1`, `busybox nc`, `/dev/udp`), coordinate with teammates via `post_note`/`read_board`, and summarize your coverage.

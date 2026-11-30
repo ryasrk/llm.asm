@@ -27,9 +27,16 @@ default rel
 
 %include "train_constants.inc"
 
-%define SPIN_LIMIT  200000
+%define SPIN_LIMIT_FAST     200000
+%define SPIN_LIMIT_CONTEND  128
+%define WAIT_SPIN_FAST      8000
+%define WAIT_SPIN_CONTEND   64
+%define WAIT_SPIN_RETRY     32
+%define CONTEND_LATCH_YIELDS 8
+%define DEFAULT_MAX_THREADS 16
 
 extern sys_mmap_anon
+extern sys_detect_cpus
 
 section .text
 
@@ -46,13 +53,37 @@ global tp_sgemm_nt
 ; ============================================================================
 
 ; ----------------------------------------------------------------------------
-; void tp_init(uint64 n_threads)
+; uint64 tp_init(uint64 n_threads)
+; rdi = requested total thread count (0 = auto; clamped to [1, MAX_THREADS])
+; Returns actual thread count in rax.
 ; ----------------------------------------------------------------------------
 tp_init:
     push    rbx
     push    r12
     push    r13
 
+    mov     r12, rdi                    ; save requested n_threads (0 = auto)
+    call    sys_detect_cpus
+    mov     r13, rax                    ; avail_cpus
+
+    test    r12, r12
+    jnz     .chk_min
+    ; Auto default: min(16, max(1, avail_cpus - 1)) to leave 1 OS headroom core
+    mov     rdi, r13
+    cmp     rdi, 1
+    jbe     .auto_one
+    dec     rdi
+    jmp     .auto_cap
+.auto_one:
+    mov     rdi, 1
+.auto_cap:
+    cmp     rdi, DEFAULT_MAX_THREADS
+    jle     .chk_max
+    mov     rdi, DEFAULT_MAX_THREADS
+    jmp     .chk_max
+
+.chk_min:
+    mov     rdi, r12
     cmp     rdi, 1
     jge     .chk_max
     mov     rdi, 1
@@ -65,6 +96,7 @@ tp_init:
     mov     dword [rel tp_gen], 0
     mov     dword [rel tp_stop], 0
     mov     dword [rel tp_waiters], 0
+    mov     dword [rel tp_yields], 0
 
     lea     rax, [rel tp_done_arr]
     xor     ecx, ecx
@@ -79,13 +111,13 @@ tp_init:
 .clr_done:
 
     cmp     rdi, 1
-    jle     .done
+    jle     .set_spin
 
     mov     r12, rdi
     mov     rbx, 1
 .spawn_lp:
     cmp     rbx, r12
-    jae     .done
+    jae     .set_spin
 
     mov     rdi, WORKER_STACK_SIZE
     call    sys_mmap_anon
@@ -111,7 +143,18 @@ tp_init:
 
 .spawn_fail:
     mov     [rel tp_n_threads], rbx
+.set_spin:
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, r13
+    jb      .spin_fast
+    mov     dword [rel tp_worker_spin], SPIN_LIMIT_CONTEND
+    mov     dword [rel tp_wait_spin], WAIT_SPIN_CONTEND
+    jmp     .done
+.spin_fast:
+    mov     dword [rel tp_worker_spin], SPIN_LIMIT_FAST
+    mov     dword [rel tp_wait_spin], WAIT_SPIN_FAST
 .done:
+    mov     rax, [rel tp_n_threads]
     pop     r13
     pop     r12
     pop     rbx
@@ -123,7 +166,9 @@ tp_init:
     xor     r13d, r13d                  ; my_gen = 0
 
 .worker_wait:
-    mov     ecx, SPIN_LIMIT
+    mov     ecx, [rel tp_worker_spin]
+    test    ecx, ecx
+    jz      .enter_futex
 .spin_lp:
     mov     eax, [rel tp_gen]
     cmp     eax, r13d
@@ -132,6 +177,7 @@ tp_init:
     dec     ecx
     jnz     .spin_lp
 
+.enter_futex:
     lock inc dword [rel tp_waiters]
     mov     eax, [rel tp_gen]
     cmp     eax, r13d
@@ -246,19 +292,36 @@ tp_run:
 
     ; Wait for workers 1 .. n_threads - 1
     lea     rdi, [rel tp_done_arr]
-    mov     rcx, 1
+    mov     r8, 1
+    mov     r9d, [rel tp_wait_spin]
 .wait_tid:
-    cmp     rcx, rbx
+    cmp     r8, rbx
     jae     .done
-    mov     rdx, rcx
+    mov     rdx, r8
     shl     rdx, 6
 .spin_tid:
     cmp     dword [rdi + rdx], r12d
     je      .next_tid
+    test    r9d, r9d
+    jz      .yield_tid
     pause
+    dec     r9d
+    jmp     .spin_tid
+.yield_tid:
+    cmp     dword [rel tp_worker_spin], SPIN_LIMIT_CONTEND
+    je      .do_yield
+    inc     dword [rel tp_yields]
+    cmp     dword [rel tp_yields], CONTEND_LATCH_YIELDS
+    jb      .do_yield
+    mov     dword [rel tp_worker_spin], SPIN_LIMIT_CONTEND
+    mov     dword [rel tp_wait_spin], WAIT_SPIN_CONTEND
+.do_yield:
+    mov     eax, SYS_sched_yield
+    syscall
+    mov     r9d, WAIT_SPIN_RETRY
     jmp     .spin_tid
 .next_tid:
-    inc     rcx
+    inc     r8
     jmp     .wait_tid
 
 .done:
@@ -326,6 +389,117 @@ transpose_worker:
     mov     r15, r11
     shl     r15, 2                      ; src_row_bytes = cols * 4
 
+    ; Fast 8x8 AVX2 in-register SIMD transpose for full 8-row strips
+    mov     rdi, r11
+    and     rdi, -8                     ; cols_8 = cols & ~7
+    lea     rsi, [r15 + r15*2]          ; 3 * src_row_bytes
+
+align 16
+.r8_lp:
+    lea     rax, [r12 + 8]
+    cmp     rax, r13
+    ja      .r_lp                       ; < 8 rows left -> scalar tail
+
+    mov     rax, r12
+    imul    rax, r15
+    lea     rbx, [r8 + rax]             ; src_p = &src[r, 0]
+    lea     rbp, [r9 + r12*4]           ; dst_p = &dst[0, r]
+
+    xor     ecx, ecx                    ; c = 0
+    test    rdi, rdi
+    jz      .c8_tail
+
+align 16
+.c8_lp:
+    ; Load 8x8 tile: rows r..r+7, cols c..c+7
+    lea     rax, [rbx + rcx*4]          ; row 0
+    vmovups ymm0, [rax]
+    vmovups ymm1, [rax + r15]
+    vmovups ymm2, [rax + r15*2]
+    vmovups ymm3, [rax + rsi]
+    lea     rax, [rax + r15*4]          ; row 4
+    vmovups ymm4, [rax]
+    vmovups ymm5, [rax + r15]
+    vmovups ymm6, [rax + r15*2]
+    vmovups ymm7, [rax + rsi]
+
+    ; Stage 1: interleave 32-bit pairs
+    vunpcklps ymm8,  ymm0, ymm1
+    vunpckhps ymm9,  ymm0, ymm1
+    vunpcklps ymm10, ymm2, ymm3
+    vunpckhps ymm11, ymm2, ymm3
+    vunpcklps ymm12, ymm4, ymm5
+    vunpckhps ymm13, ymm4, ymm5
+    vunpcklps ymm14, ymm6, ymm7
+    vunpckhps ymm15, ymm6, ymm7
+
+    ; Stage 2: combine 64-bit halves within 128-bit lanes
+    vshufps ymm0, ymm8,  ymm10, 0x44
+    vshufps ymm1, ymm8,  ymm10, 0xEE
+    vshufps ymm2, ymm9,  ymm11, 0x44
+    vshufps ymm3, ymm9,  ymm11, 0xEE
+    vshufps ymm4, ymm12, ymm14, 0x44
+    vshufps ymm5, ymm12, ymm14, 0xEE
+    vshufps ymm6, ymm13, ymm15, 0x44
+    vshufps ymm7, ymm13, ymm15, 0xEE
+
+    ; Stage 3: cross-lane 128-bit permute -> 8 transposed rows of 8 floats
+    vperm2f128 ymm8,  ymm0, ymm4, 0x20
+    vperm2f128 ymm9,  ymm1, ymm5, 0x20
+    vperm2f128 ymm10, ymm2, ymm6, 0x20
+    vperm2f128 ymm11, ymm3, ymm7, 0x20
+    vperm2f128 ymm12, ymm0, ymm4, 0x31
+    vperm2f128 ymm13, ymm1, ymm5, 0x31
+    vperm2f128 ymm14, ymm2, ymm6, 0x31
+    vperm2f128 ymm15, ymm3, ymm7, 0x31
+
+    ; Store 8 contiguous 32B rows to dst[c..c+7, r..r+7]
+    lea     rdx, [r14 + r14*2]          ; 3 * dst_row_bytes
+    vmovups [rbp],         ymm8
+    vmovups [rbp + r14],   ymm9
+    vmovups [rbp + r14*2], ymm10
+    vmovups [rbp + rdx],   ymm11
+    lea     rbp, [rbp + r14*4]
+    vmovups [rbp],         ymm12
+    vmovups [rbp + r14],   ymm13
+    vmovups [rbp + r14*2], ymm14
+    vmovups [rbp + rdx],   ymm15
+    lea     rbp, [rbp + r14*4]
+
+    add     rcx, 8
+    cmp     rcx, rdi
+    jb      .c8_lp
+
+.c8_tail:
+    ; Scalar tail for remaining cols [cols_8 .. cols) across rows r..r+7
+    cmp     rcx, r11
+    jae     .r8_next
+    lea     rax, [rbx + rcx*4]
+    mov     edx, [rax]
+    mov     [rbp + 0], edx
+    mov     edx, [rax + r15]
+    mov     [rbp + 4], edx
+    mov     edx, [rax + r15*2]
+    mov     [rbp + 8], edx
+    mov     edx, [rax + rsi]
+    mov     [rbp + 12], edx
+    lea     rax, [rax + r15*4]
+    mov     edx, [rax]
+    mov     [rbp + 16], edx
+    mov     edx, [rax + r15]
+    mov     [rbp + 20], edx
+    mov     edx, [rax + r15*2]
+    mov     [rbp + 24], edx
+    mov     edx, [rax + rsi]
+    mov     [rbp + 28], edx
+    add     rbp, r14
+    inc     rcx
+    jmp     .c8_tail
+
+.r8_next:
+    add     r12, 8
+    jmp     .r8_lp
+
 .r_lp:
     cmp     r12, r13
     jae     .done
@@ -349,6 +523,7 @@ transpose_worker:
     inc     r12
     jmp     .r_lp
 .done:
+    vzeroupper
     pop     r15
     pop     r14
     pop     r13
@@ -814,9 +989,12 @@ sgemm_worker:
 ; ============================================================================
 section .bss
 alignb 64
-tp_gen:       resd 1
-tp_stop:      resd 1
-tp_n_threads: resq 1
+tp_gen:         resd 1
+tp_stop:        resd 1
+tp_worker_spin: resd 1
+tp_wait_spin:   resd 1
+tp_yields:      resd 1
+tp_n_threads:   resq 1
 tp_fn:        resq 1
 tp_arg:       resq 1
 

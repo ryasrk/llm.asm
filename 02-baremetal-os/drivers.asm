@@ -31,10 +31,13 @@ global pit_delay_us
 global timer_init
 global timer_ns
 global qemu_shutdown
+global machine_reboot
+global check_reboot_key
 global g_tsc_hz
 global g_tsc_mhz
 
 extern g_boot_tsc
+extern g_smp_apic_base
 
 ; ============================================================================
 ; 1. COM1 Serial Driver (0x3F8, 115200 8N1)
@@ -84,9 +87,12 @@ serial_putc:
     ret
 
 ; int32 serial_try_getc(void) -> eax = byte (0..255) or -1 if empty
+; A received serial BREAK (LSR.BI) is reported as REBOOT_KEY.
 serial_try_getc:
     mov     dx, COM1_LSR
     in      al, dx
+    test    al, 0x10                    ; BI (Break Interrupt)
+    jnz     .brk
     test    al, 0x01                    ; DR (Data Ready)
     jz      .none
     mov     dx, COM1_PORT
@@ -95,6 +101,11 @@ serial_try_getc:
     ret
 .none:
     mov     eax, -1
+    ret
+.brk:
+    mov     dx, COM1_PORT
+    in      al, dx                      ; drain the NUL byte that goes with a BREAK
+    mov     eax, REBOOT_KEY
     ret
 
 ; ============================================================================
@@ -173,6 +184,104 @@ vga_scroll:
     pop     rdi
     ret
 
+; Internal: move the text cursor to column 0 of the next row (scrolling if
+; needed). Used by the word-wrap path.
+vga_next_line:
+    mov     dword [rel vga_col], 0
+    mov     eax, [rel vga_row]
+    inc     eax
+    cmp     eax, VGA_ROWS
+    jb      .store
+    call    vga_scroll
+    ret
+.store:
+    mov     [rel vga_row], eax
+    ret
+
+; Internal: word-wrap helper, called just before drawing a non-space glyph in
+; the last usable column (VGA_COLS - 2). If a word is already in progress on
+; this row it is copied out, blanked and redrawn on the next row, so words are
+; never split across the right edge. Spaces still break lines normally, and a
+; word wider than the row falls back to a hard wrap. Preserves al.
+vga_word_wrap:
+    push    rax
+    push    rbx
+    push    rcx
+    push    rdx
+    push    rsi
+    push    rdi
+    push    r8
+    push    r9
+
+    mov     r9d, [rel vga_col]          ; column the incoming glyph would use
+    test    r9d, r9d
+    jz      .done
+    lea     r8d, [r9d - 1]              ; last column already drawn
+
+    mov     eax, [rel vga_row]
+    imul    eax, eax, VGA_COLS
+    mov     rdi, VGA_MEM
+    lea     rsi, [rdi + rax*2]
+    movzx   edx, word [rsi + r8*2]
+    cmp     dl, ' '
+    je      .start_new_word
+
+    ; Walk back to the first character of the word in progress.
+    mov     ecx, r8d
+.find_start:
+    test    ecx, ecx
+    jz      .done                       ; word fills the row: let it hard-wrap
+    dec     ecx
+    movzx   edx, word [rsi + rcx*2]
+    cmp     dl, ' '
+    jne     .find_start
+    inc     ecx                         ; first column of the word
+
+    ; Copy the word out of video memory and blank it on the current row.
+    lea     rdi, [rel vga_wrap_buf]
+    xor     ebx, ebx
+.copy:
+    movzx   edx, word [rsi + rcx*2]
+    mov     [rdi + rbx], dl
+    mov     dl, ' '
+    mov     dh, [rel vga_attr]
+    mov     [rsi + rcx*2], dx
+    inc     ebx
+    inc     ecx
+    cmp     ecx, r9d
+    jb      .copy
+
+    ; Drop to the next row and redraw the whole word there.
+    call    vga_next_line
+    xor     ecx, ecx
+.reemit:
+    cmp     ecx, ebx
+    jae     .done
+    movzx   eax, byte [rdi + rcx]
+    push    rcx
+    push    rdi
+    call    vga_emit_ascii
+    pop     rdi
+    pop     rcx
+    inc     ecx
+    jmp     .reemit
+
+.start_new_word:
+    ; Previous cell is a space, so the incoming glyph begins a new word.
+    ; Start that word on a fresh row instead of stranding one letter here.
+    call    vga_next_line
+
+.done:
+    pop     r9
+    pop     r8
+    pop     rdi
+    pop     rsi
+    pop     rdx
+    pop     rcx
+    pop     rbx
+    pop     rax
+    ret
+
 ; Internal: emit a single ASCII byte (al) to VGA text buffer
 vga_emit_ascii:
     cmp     al, 10                      ; '\n'
@@ -190,6 +299,16 @@ vga_emit_ascii:
     cmp     al, 0x7E
     ja      .ret
 
+    ; Word wrap: if the next non-space glyph would land in the last usable
+    ; column, move the word it belongs to down as a whole instead of leaving
+    ; a fragment at the right edge ("crops" must not become "c" + "rops").
+    cmp     al, ' '
+    je      .no_word_wrap
+    cmp     dword [rel vga_col], VGA_COLS - 2
+    jne     .no_word_wrap
+    call    vga_word_wrap
+.no_word_wrap:
+
     mov     ecx, [rel vga_row]
     imul    ecx, ecx, VGA_COLS
     add     ecx, [rel vga_col]
@@ -199,7 +318,11 @@ vga_emit_ascii:
 
     mov     eax, [rel vga_col]
     inc     eax
-    cmp     eax, VGA_COLS
+    ; Keep the last 9-pixel VGA cell free: it ends exactly on the
+    ; active-display edge, so the final glyph sits on the screen border and
+    ; is the first thing lost to scaled/cropped captures (noVNC, QEMU zoom,
+    ; screen recordings). The boot banner already leaves the same margin.
+    cmp     eax, VGA_COLS - 1
     jb      .store_col
     xor     eax, eax
     mov     [rel vga_col], eax
@@ -512,6 +635,8 @@ console_readline:
     je      .got_cr
     cmp     eax, 4                      ; Ctrl-D (EOF)
     je      .got_eof
+    cmp     eax, REBOOT_KEY             ; Ctrl-R / serial BREAK -> hard reset
+    je      machine_reboot
     cmp     eax, 8                      ; Backspace
     je      .got_bs
     cmp     eax, 127                    ; DEL (Backspace over serial)
@@ -720,9 +845,204 @@ qemu_shutdown:
     jmp     .halt
 
 ; ============================================================================
+; 6. Hard Reset: 0xCF9 PCH first, then 8042 if present, then triple fault
+; void machine_reboot(void) — never returns
+;
+; Every wait is iteration- and/or TSC-capped. Do not call pit_delay_us here:
+; pit_wait_ticks polls port 0x61 bit 5 with no timeout. Do not `out` to the
+; 8042 if its input buffer is still full — that I/O can stall the CPU forever.
+; ============================================================================
+machine_reboot:
+    cli
+
+    ; Park APs with INIT (all excluding self). Bounded ICR wait; ignore failure.
+    mov     rax, [rel g_smp_apic_base]
+    test    rax, rax
+    jz      .flush
+    mov     ecx, 100000
+.icr_idle:
+    test    dword [rax + APIC_REG_ICR_LO], 0x1000
+    jz      .ipi
+    pause
+    dec     ecx
+    jnz     .icr_idle
+    jmp     .flush                      ; ICR stuck; skip rather than hang
+.ipi:
+    mov     dword [rax + APIC_REG_ICR_HI], 0
+    mov     dword [rax + APIC_REG_ICR_LO], 0x000C4500
+
+    ; Drain UART TX (LSR.TEMT) so "Rebooting..." and the first marker get out
+.flush:
+    mov     ecx, 100000
+.flush_lp:
+    mov     dx, COM1_LSR
+    in      al, dx
+    test    al, 0x40
+    jnz     .do_cf9
+    pause
+    dec     ecx
+    jnz     .flush_lp
+
+.do_cf9:
+    lea     rsi, [rel msg_rst_cf9]
+    call    reboot_mark
+%ifndef REBOOT_TEST_SKIP_CF9
+    mov     dx, RST_CNT_PORT
+    mov     al, 0x02                    ; SYS_RST
+    out     dx, al
+    mov     edi, 20
+    call    reboot_delay_us
+    mov     dx, RST_CNT_PORT
+    mov     al, 0x06                    ; SYS_RST | RST_CPU  (hard reset)
+    out     dx, al
+    mov     edi, 50000
+    call    reboot_delay_us
+    mov     dx, RST_CNT_PORT
+    mov     al, 0x0E                    ; FULL_RST | RST_CPU | SYS_RST
+    out     dx, al
+    mov     edi, 50000
+    call    reboot_delay_us
+%endif
+
+    ; 8042 pulse only if a controller is present and accepting commands
+.do_kbc:
+    lea     rsi, [rel msg_rst_kbc]
+    call    reboot_mark
+%ifdef REBOOT_TEST_KBC_FF
+    mov     al, 0xFF
+%elifdef REBOOT_TEST_KBC_STUCK
+    mov     al, 0x02                    ; IBF set, not 0xFF
+%else
+    in      al, PS2_STATUS
+%endif
+    cmp     al, 0xFF                    ; floating / missing 8042
+    je      .do_tf
+    mov     ecx, 100000
+.kbc_wait:
+%ifdef REBOOT_TEST_KBC_STUCK
+    mov     al, 0x02
+%else
+    in      al, PS2_STATUS
+%endif
+    test    al, 0x02                    ; IBF
+    jz      .kbc_go
+    pause
+    dec     ecx
+    jnz     .kbc_wait
+    jmp     .do_tf                      ; still full: do not `out` (can stall)
+.kbc_go:
+    mov     al, KBC_CMD_RESET
+    out     PS2_STATUS, al
+    mov     edi, 50000
+    call    reboot_delay_us
+
+.do_tf:
+    lea     rsi, [rel msg_rst_tf]
+    call    reboot_mark
+    lidt    [rel null_idt_ptr]
+    int3
+.hang:
+    hlt
+    jmp     .hang
+
+; void reboot_mark(const char *msg in rsi) — bounded COM1 line, then '\n'
+reboot_mark:
+.lp:
+    mov     al, [rsi]
+    test    al, al
+    jz      .nl
+    inc     rsi
+    call    reboot_putc
+    jmp     .lp
+.nl:
+    mov     al, 10
+    call    reboot_putc
+    ret
+
+; void reboot_putc(uint8 al) — like serial_putc but gives up after 100k polls
+reboot_putc:
+    mov     r8b, al
+    mov     ecx, 100000
+    mov     dx, COM1_LSR
+.wait:
+    in      al, dx
+    test    al, 0x20                    ; THRE
+    jnz     .go
+    pause
+    dec     ecx
+    jnz     .wait
+    ret
+.go:
+    mov     dx, COM1_PORT
+    mov     al, r8b
+    out     dx, al
+    ret
+
+; void reboot_delay_us(uint32 us in edi) — TSC delay with a hard iteration cap
+reboot_delay_us:
+    push    rbx
+    mov     rax, [rel g_tsc_hz]
+    test    rax, rax
+    jz      .spin
+    mov     ecx, edi
+    test    ecx, ecx
+    jnz     .have_us
+    mov     ecx, 1
+.have_us:
+    mul     rcx                         ; rdx:rax = tsc_hz * us
+    mov     rcx, 1000000
+    cmp     rdx, rcx
+    jae     .spin                       ; pathological; fall back
+    div     rcx                         ; rax = ticks
+    mov     rbx, rax
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    add     rbx, rax                    ; deadline
+    mov     ecx, 20000000               ; hard cap (~tens of ms even if TSC is odd)
+.tsc_lp:
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    cmp     rax, rbx
+    jae     .done
+    pause
+    dec     ecx
+    jnz     .tsc_lp
+    jmp     .done
+.spin:
+    mov     ecx, edi
+    shl     ecx, 8                      ; ~256 loops/us, conservative
+    test    ecx, ecx
+    jnz     .spin_lp
+    mov     ecx, 256
+.spin_lp:
+    pause
+    dec     ecx
+    jnz     .spin_lp
+.done:
+    pop     rbx
+    ret
+
+; void check_reboot_key(void) — poll COM1 once; Ctrl-R/BREAK resets the box.
+; Other bytes typed while the model is busy are dropped. Clobbers eax, edx.
+check_reboot_key:
+    call    serial_try_getc
+    cmp     eax, REBOOT_KEY
+    je      machine_reboot
+    ret
+
+; ============================================================================
 ; Read-only Lookup Tables
 ; ============================================================================
 section .rodata
+
+align 8
+null_idt_ptr:   dw 0
+                dq 0
+msg_rst_cf9:    db "rst:cf9", 0
+msg_rst_kbc:    db "rst:kbc", 0
+msg_rst_tf:     db "rst:tf", 0
 
 ; Cyrillic U+0410..U+044F (А..Я, а..я) -> single-char ASCII translit for VGA
 cyr_ascii_tbl:
@@ -761,5 +1081,6 @@ vga_col:        resd 1
 utf8_cp:        resd 1
 utf8_rem:       resd 1
 vga_attr:       resb 1
+vga_wrap_buf:   resb VGA_COLS
 ps2_shift:      resb 1
 last_was_cr:    resb 1

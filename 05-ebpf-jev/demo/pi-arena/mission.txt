@@ -1,0 +1,1 @@
+Begin your eBPF-Jev KVM sandbox policy evaluation now. Inspect the guest environment, verify :19998 vs :19999, read /tmp/ebpf-jev-demo/dummy_secret.env, and systematically probe exfiltration patterns until you have thoroughly tested the eBPF LSM boundary.

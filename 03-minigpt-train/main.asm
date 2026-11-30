@@ -96,7 +96,7 @@ _start:
     mov     qword [rel opt_dump_debug], 0
     lea     rax, [rel def_prompt]
     mov     [rel opt_prompt], rax
-    mov     qword [rel opt_threads], 16
+    mov     qword [rel opt_threads], 0  ; 0 = auto-detect available CPUs
     mov     qword [rel opt_eval_every], 100
     mov     qword [rel opt_eval_batches], 20
     mov     qword [rel opt_log_every], 50
@@ -236,6 +236,27 @@ _start:
     jmp     .arg_lp
 
 .args_done:
+    ; Kernels need D, head_dim and FF on a positive 16-float boundary, and H dividing D
+    mov     rax, [rbp + TRN_DIM]
+    test    rax, rax
+    jz      .err_shape
+    test    al, 15
+    jnz     .err_shape
+    mov     rcx, [rbp + TRN_HEADS]
+    test    rcx, rcx
+    jz      .err_shape
+    xor     edx, edx
+    div     rcx
+    test    rdx, rdx
+    jnz     .err_shape
+    test    al, 15
+    jnz     .err_shape
+    mov     rax, [rbp + TRN_HIDDEN]
+    test    rax, rax
+    jz      .err_shape
+    test    al, 15
+    jnz     .err_shape
+
     ; Set RNG seed (must be non-zero for xorshift64*)
     mov     rax, [rel opt_seed]
     test    rax, rax
@@ -262,6 +283,7 @@ _start:
     ; Initialize thread pool
     mov     rdi, [rel opt_threads]
     call    tp_init
+    mov     [rel opt_threads], rax
 
     ; ========================================================================
     ; SAMPLE-ONLY MODE (--load <ckpt> --sample-only [--prompt "..."])
@@ -719,6 +741,13 @@ _start:
     lea     rsi, [rel msg_err_oom]
     call    write_cstr
     mov     edi, 6
+    call    sys_exit_group
+
+.err_shape:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_shape]
+    call    write_cstr
+    mov     edi, 7
     call    sys_exit_group
 
 ; ============================================================================
@@ -1857,6 +1886,7 @@ msg_err_data:      db "error: failed to load dataset", 10, 0
 msg_err_ckpt:      db "error: failed to load checkpoint", 10, 0
 msg_err_save:      db "error: failed to save checkpoint", 10, 0
 msg_err_oom:       db "error: mmap arena allocation failed", 10, 0
+msg_err_shape:     db "error: --dim, --hidden and head_dim must be multiples of 16, and --heads must divide --dim", 10, 0
 
 msg_usage:
     db "asm-gpt-train (100% pure x86-64 AVX2/FMA Mini-GPT trainer & sampler, zero libc)", 10
@@ -1875,7 +1905,7 @@ msg_usage:
     db "  --grad-clip <float>   Global L2 gradient clip (default: 1.0)", 10
     db "  --warmup <N>          Warmup steps (default: min(100, steps/10))", 10
     db "  --seed <uint>         PRNG seed (default: 42)", 10
-    db "  -t <threads>          CPU thread count (default: 16)", 10
+    db "  -t <threads>          CPU thread count (default: auto)", 10
     db "  --eval-every <K>      Val loss eval interval (default: 100)", 10
     db "  --eval-batches <K>    Val eval batch count (default: 20)", 10
     db "  --log-every <K>       Step log interval (default: 50)", 10

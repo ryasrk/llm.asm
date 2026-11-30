@@ -22,9 +22,16 @@ default rel
 %define FAST_Q8 1
 %endif
 
-%define SPIN_LIMIT  200000
+%define SPIN_LIMIT_FAST     200000
+%define SPIN_LIMIT_CONTEND  128
+%define WAIT_SPIN_FAST      8000
+%define WAIT_SPIN_CONTEND   64
+%define WAIT_SPIN_RETRY     32
+%define CONTEND_LATCH_YIELDS 8
+%define DEFAULT_MAX_THREADS 32
 
 extern sys_mmap_anon
+extern sys_detect_cpus
 extern matmul_q8_0_range
 %if FAST_Q8
 extern quantize_x_q8_0
@@ -41,14 +48,37 @@ global tp_gqa_attn
 %endif
 
 ; ----------------------------------------------------------------------------
-; void tp_init(uint64 n_threads)
-; rdi = requested total thread count (clamped to [1, MAX_THREADS])
+; uint64 tp_init(uint64 n_threads)
+; rdi = requested total thread count (0 = auto; clamped to [1, MAX_THREADS])
+; Returns actual thread count in rax.
 ; ----------------------------------------------------------------------------
 tp_init:
     push    rbx
     push    r12
     push    r13
 
+    mov     r12, rdi                    ; save requested n_threads (0 = auto)
+    call    sys_detect_cpus
+    mov     r13, rax                    ; avail_cpus
+
+    test    r12, r12
+    jnz     .chk_min
+    ; Auto default: min(32, max(1, avail_cpus - 1)) to leave 1 OS headroom core
+    mov     rdi, r13
+    cmp     rdi, 1
+    jbe     .auto_one
+    dec     rdi
+    jmp     .auto_cap
+.auto_one:
+    mov     rdi, 1
+.auto_cap:
+    cmp     rdi, DEFAULT_MAX_THREADS
+    jle     .chk_max
+    mov     rdi, DEFAULT_MAX_THREADS
+    jmp     .chk_max
+
+.chk_min:
+    mov     rdi, r12
     cmp     rdi, 1
     jge     .chk_max
     mov     rdi, 1
@@ -61,6 +91,7 @@ tp_init:
     mov     dword [rel tp_gen], 0
     mov     dword [rel tp_stop], 0
     mov     dword [rel tp_waiters], 0
+    mov     dword [rel tp_yields], 0
 
     ; Clear per-worker completion slots
     lea     rax, [rel tp_done_arr]
@@ -76,13 +107,13 @@ tp_init:
 .clr_done:
 
     cmp     rdi, 1
-    jle     .done
+    jle     .set_spin
 
     mov     r12, rdi                    ; total threads
     mov     rbx, 1                      ; worker tid = 1 .. n_threads - 1
 .spawn_lp:
     cmp     rbx, r12
-    jae     .done
+    jae     .set_spin
 
     mov     rdi, WORKER_STACK_SIZE
     call    sys_mmap_anon
@@ -108,7 +139,18 @@ tp_init:
 
 .spawn_fail:
     mov     [rel tp_n_threads], rbx
+.set_spin:
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, r13
+    jb      .spin_fast
+    mov     dword [rel tp_worker_spin], SPIN_LIMIT_CONTEND
+    mov     dword [rel tp_wait_spin], WAIT_SPIN_CONTEND
+    jmp     .done
+.spin_fast:
+    mov     dword [rel tp_worker_spin], SPIN_LIMIT_FAST
+    mov     dword [rel tp_wait_spin], WAIT_SPIN_FAST
 .done:
+    mov     rax, [rel tp_n_threads]
     pop     r13
     pop     r12
     pop     rbx
@@ -123,7 +165,9 @@ tp_init:
     xor     r13d, r13d                  ; r13d = my_gen = 0
 
 .worker_wait:
-    mov     ecx, SPIN_LIMIT
+    mov     ecx, [rel tp_worker_spin]
+    test    ecx, ecx
+    jz      .enter_futex
 .spin_lp:
     mov     eax, [rel tp_gen]
     cmp     eax, r13d
@@ -132,6 +176,7 @@ tp_init:
     dec     ecx
     jnz     .spin_lp
 
+.enter_futex:
     lock inc dword [rel tp_waiters]
     mov     eax, [rel tp_gen]
     cmp     eax, r13d
@@ -347,19 +392,36 @@ tp_matmul_q8_0:
 .wait_workers:
     ; Wait for each worker tid = 1 .. n_threads-1 to store new_gen in its cache line
     lea     rdi, [rel tp_done_arr]
-    mov     rcx, 1
+    mov     r8, 1
+    mov     r9d, [rel tp_wait_spin]
 .wait_tid:
-    cmp     rcx, rbx
+    cmp     r8, rbx
     jae     .all_done
-    mov     rdx, rcx
+    mov     rdx, r8
     shl     rdx, 6                      ; tid * 64
 .spin_tid:
     cmp     dword [rdi + rdx], r12d
     je      .next_tid
+    test    r9d, r9d
+    jz      .yield_tid
     pause
+    dec     r9d
+    jmp     .spin_tid
+.yield_tid:
+    cmp     dword [rel tp_worker_spin], SPIN_LIMIT_CONTEND
+    je      .do_yield
+    inc     dword [rel tp_yields]
+    cmp     dword [rel tp_yields], CONTEND_LATCH_YIELDS
+    jb      .do_yield
+    mov     dword [rel tp_worker_spin], SPIN_LIMIT_CONTEND
+    mov     dword [rel tp_wait_spin], WAIT_SPIN_CONTEND
+.do_yield:
+    mov     eax, SYS_sched_yield
+    syscall
+    mov     r9d, WAIT_SPIN_RETRY
     jmp     .spin_tid
 .next_tid:
-    inc     rcx
+    inc     r8
     jmp     .wait_tid
 
 .all_done:
@@ -421,9 +483,12 @@ tp_gqa_attn:
 
 section .bss
 alignb 64
-tp_gen:       resd 1
-tp_stop:      resd 1
-tp_n_threads: resq 1
+tp_gen:         resd 1
+tp_stop:        resd 1
+tp_worker_spin: resd 1
+tp_wait_spin:   resd 1
+tp_yields:      resd 1
+tp_n_threads:   resq 1
 tp_W:         resq 1
 tp_x:         resq 1
 tp_out:       resq 1

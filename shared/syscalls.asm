@@ -20,6 +20,9 @@ global sys_munmap
 global sys_write_all
 global sys_clock_ns
 global sys_exit_group
+%ifndef BARE_METAL
+global sys_detect_cpus
+%endif
 global str_len
 global str_eq
 global parse_u64
@@ -169,6 +172,56 @@ sys_exit_group:
     mov     eax, SYS_exit_group
     syscall
     hlt
+
+%ifndef BARE_METAL
+; ----------------------------------------------------------------------------
+; uint64 sys_detect_cpus(void)
+; Queries Linux sched_getaffinity(0, 128, buf) and counts allowed CPUs.
+; Returns >= 1 in rax (falls back to 1 on error).
+; ----------------------------------------------------------------------------
+sys_detect_cpus:
+    sub     rsp, 136                    ; 128B cpumask + 8B align (16B aligned)
+    xor     edi, edi                    ; pid = 0 (calling thread)
+    mov     esi, 128                    ; cpusetsize = 128 bytes
+    mov     rdx, rsp
+    mov     eax, SYS_sched_getaffinity
+    syscall
+    test    rax, rax
+    jle     .fallback
+
+    cmp     rax, 128
+    jle     .len_ok
+    mov     eax, 128
+.len_ok:
+    xor     ecx, ecx                    ; cpu count
+    xor     r8d, r8d                    ; byte index
+.byte_lp:
+    cmp     r8, rax
+    jae     .cnt_done
+    movzx   edx, byte [rsp + r8]
+.bit_lp:
+    test    edx, edx
+    jz      .bit_next
+    lea     r9d, [edx - 1]
+    and     edx, r9d
+    inc     ecx
+    jmp     .bit_lp
+.bit_next:
+    inc     r8
+    jmp     .byte_lp
+
+.cnt_done:
+    test    ecx, ecx
+    jz      .fallback
+    mov     eax, ecx
+    add     rsp, 136
+    ret
+
+.fallback:
+    mov     eax, 1
+    add     rsp, 136
+    ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; uint64 str_len(const char *s)

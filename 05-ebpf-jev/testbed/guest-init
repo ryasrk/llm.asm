@@ -1,0 +1,15 @@
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs dev /dev 2>/dev/null || true
+mkdir -p /work /sys/fs/cgroup /sys/kernel/security /run
+mount -t securityfs securityfs /sys/kernel/security
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+modprobe 9pnet_virtio
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 workspace /work
+cd /work || exit 1
+ip link set lo up
+if bash testbed/guest-run.sh; then echo JEV_GUEST_SUCCESS; else echo JEV_GUEST_FAILED; fi
+sync
+exec busybox poweroff -f

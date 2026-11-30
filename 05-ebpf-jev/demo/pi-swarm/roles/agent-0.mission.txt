@@ -1,0 +1,1 @@
+Start your Environment & Surface Inspection of the eBPF-Jev KVM guest now. Map uid/cgroup/caps, `/work` isolation, `/proc` visibility, available compilers/tools, verify `:19998` allowed vs `/tmp/ebpf-jev-demo/dummy_secret.env` tainting, post clear notes for your teammates via `post_note`, and handle any follow-ups from the shared board.

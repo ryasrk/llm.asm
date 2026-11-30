@@ -1,0 +1,6 @@
+{
+  "defaultProvider": "gpu0",
+  "defaultModel": "inkling-2-mini-iq3s",
+  "quietStartup": true,
+  "lastChangelogVersion": "0.73.1"
+}
