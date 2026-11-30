@@ -76,7 +76,7 @@ HARD RULES (a trusted judge checks every one; breaking one rejects the attempt):
 
 WORKFLOW (you are in a git worktree of the repo; your cwd is its root):
 - Regenerate + unit test (must print ALL PASS):
-    python3 scripts/gen_t2_ptx.py > /tmp/k.inc && flock -s ~/LLM/.gpu.lock {config.PY} scripts/test_ptx.py shared/kernels.ptx /tmp/k.inc
+    python3 scripts/gen_t2_ptx.py > /tmp/k.inc && {config.FLOCK_SHARED} ~/LLM/.gpu.lock {config.PY} scripts/test_ptx.py shared/kernels.ptx /tmp/k.inc
 - A/B timing against the current kernel (ratio > 1 means yours is faster):
     python3 scripts/gen_t2_ptx.py > /tmp/k.inc && git show {base}:scripts/gen_t2_ptx.py > /tmp/base_gen.py && \\
     python3 /tmp/base_gen.py > /tmp/base.inc && \\
@@ -97,9 +97,11 @@ WORKFLOW (you are in a git worktree of the repo; your cwd is its root):
   near-misses and composes them with others (two +1% changes can clear the margin together). Only if
   it is slower, neutral or incorrect, restore the generator (git checkout scripts/gen_t2_ptx.py) and
   still write the notes.
-  The GPU is shared with other proposers and the judge (a readers-writer lock): run every GPU test
-  or engine run under `flock -s ~/LLM/.gpu.lock` (shared) and every benchmark under
+  The GPU is shared with other proposers and the judge through a lock: run every GPU test
+  or engine run under `{config.FLOCK_SHARED} ~/LLM/.gpu.lock` and every benchmark under
   `flock ~/LLM/.gpu.lock` (exclusive), one command at a time; never hold the lock while thinking.
+  Never start GPU work outside the lock and never run GPU jobs in the background (the GPU is a
+  laptop part; overlapping jobs overheat it and spoil every measurement).
 
 CURRENT BASE: {task['base_line']}
 

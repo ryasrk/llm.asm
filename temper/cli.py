@@ -34,7 +34,7 @@ import sys
 from pathlib import Path
 
 from . import config, lessons, tree
-from .util import sh
+from .util import cooldown, job_lock, sh
 from .config import Settings
 from .loop import Run
 from . import providers
@@ -154,6 +154,8 @@ def run_cmd(a):
             if run.budget.exhausted():
                 run.log(f"max-cost reached (${run.budget.spent:.2f}); stopping before step {i}")
                 break
+            if i:
+                cooldown(run.log)   # let the GPU cool between search steps
             kept = run.step(i, make, a.target, flavors, k=k, max_parallel=par)
             run.log(f"step {i}: {'kept ' + kept['id'] if kept else 'nothing kept'}")
         print(run.report())
@@ -321,14 +323,15 @@ def main(argv=None):
     p.add_argument("--prune", action="store_true")
     add_workflow_parsers(sub)
     a = ap.parse_args(argv)
+    if a.cmd == "promote" and a.yes:
+        with job_lock(f"temper promote {a.run}"):
+            return workflow_cmd(a)
     if a.cmd in WORKFLOW:
         return workflow_cmd(a)
-    if a.cmd == "selftest":
-        return selftest(a)
-    if a.cmd == "gate":
-        return gate(a)
-    if a.cmd == "run":
-        return run_cmd(a)
+    if a.cmd in ("selftest", "gate", "run"):
+        what = f"temper {a.cmd}" + (f" --target {a.target}" if a.cmd == "run" else "")
+        with job_lock(what):
+            return {"selftest": selftest, "gate": gate, "run": run_cmd}[a.cmd](a)
     if a.cmd == "clean":
         return clean(a)
     if a.cmd == "providers":

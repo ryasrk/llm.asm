@@ -126,6 +126,7 @@ fallback written; the repair round was added after that), the second invocation'
 | `replays.py` | self-test: a known win and negative cases the judge must decide correctly, plus the parallel scenario |
 | `workflow.py` | `status`, `promote`, `campaign` (bandit allocator), `consolidate` (playbooks) |
 | `test_workflow.py` | tests for workflow.py (no GPU, no LLM spend) |
+| `test_gpu_guard.py` | tests for the job lock, serial GPU lock, thermal guard and cooldown (no GPU) |
 | `playbooks/` | consolidated per-target playbooks, included in proposer prompts |
 | `searchtest.py` | self-test cases `search-logic` (no GPU) and `parallel-frontier` (replay proposers in parallel) |
 
@@ -160,8 +161,9 @@ time, so the two are pipelined.
   sandbox and runs in its own thread (at most `--max-parallel`). Finished proposals go into a queue;
   the main thread, the only one that talks to the (not thread-safe) judge, evaluates them one at a
   time in completion order while the others are still working. The readers-writer flock on
-  `~/LLM/.gpu.lock` keeps timing clean: benchmarks (judge and proposers) take it exclusive, tests and
-  engine runs take it shared (proposers are told to use `flock -s` / `flock`). Within a step every candidate is judged against the same base; the
+  `~/LLM/.gpu.lock` keeps timing clean: benchmarks (judge and proposers) take it exclusive; tests and
+  engine runs take it shared only with `TEMPER_GPU_PARALLEL=1`, otherwise exclusive too (see
+  "GPU load and heat"); proposers are told the matching `flock` form. Within a step every candidate is judged against the same base; the
   step then composes the winners (each winner's `delta.diff` relative to the step's starting point,
   applied together), confirms the best with the full KL / identity gate and keeps it.
 - **Diversity.** With K > 1 each proposer gets an *angle*: a technique family of its flavor
@@ -195,6 +197,20 @@ time, so the two are pipelined.
   is placed on the frontier and step 1 must expand it: one child builds on it (its judged patch must
   contain the near-miss, nothing kept), one restores its starting point (reported as no change, not
   judged).
+
+## GPU load and heat
+
+On 2026-11-29 a run, a self-test and a promote overlapped for hours and held this laptop GPU at
+74 °C / 99 %. Since then (all in `util.py`, knobs in `config.py`, tests in `test_gpu_guard.py`):
+
+| guard | default | env |
+|---|---|---|
+| **job lock** `~/LLM/.temper-job.lock`: one `run` / `selftest` / `gate` / `promote --yes` at a time; a second one waits and prints who holds it (`pid, command, since`). Child processes (a campaign's `temper run` rounds) inherit it. | on | `TEMPER_NO_JOB_LOCK=1` |
+| **serial GPU**: tests and engine runs take the GPU lock exclusive, so parallel proposers queue for the GPU instead of loading it together (they still think in parallel) | on | `TEMPER_GPU_PARALLEL=1` |
+| **thermal guard**: whoever takes the GPU lock exclusive first waits while the GPU is >= 80 °C, until 70 °C (max 15 min); checked at most every 5 s via `nvidia-smi` | 80 / 70 °C | `TEMPER_GPU_MAX_TEMP` (0 = off), `TEMPER_GPU_RESUME_TEMP`, `TEMPER_GPU_COOL_MAX_S` |
+| **cooldown** between search steps and between campaign rounds, then the thermal check | 30 s | `TEMPER_COOLDOWN_S` |
+
+The thermal guard also helps the measurements: a throttling GPU makes A/B ratios noisy.
 
 ## Providers / cloud LLMs (providers.py, agent.py)
 

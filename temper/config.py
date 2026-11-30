@@ -32,6 +32,16 @@ AGENT_TOOL_OUTPUT = 12000     # characters of tool output returned to the model 
 AGENT_EFFORT = os.environ.get("TEMPER_EFFORT") or None   # reasoning effort sent to APIs that take one
 CODEX_HOME = Path(os.environ.get("CODEX_HOME", HOME / ".codex"))
 
+# GPU load and heat (util.gpu_lock / job_lock / thermal_wait / cooldown). A laptop GPU under several
+# overlapping jobs ran at 74 °C / 99 % for hours; these keep one heavy job and one GPU user at a time.
+JOB_LOCK = not os.environ.get("TEMPER_NO_JOB_LOCK")             # one run / selftest / promote at a time
+GPU_SERIAL = not os.environ.get("TEMPER_GPU_PARALLEL")          # tests and engine runs never overlap
+FLOCK_SHARED = "flock" if GPU_SERIAL else "flock -s"            # shell form of the "shared" GPU lock
+GPU_MAX_TEMP = float(os.environ.get("TEMPER_GPU_MAX_TEMP", 80))      # °C; 0 disables the guard
+GPU_RESUME_TEMP = float(os.environ.get("TEMPER_GPU_RESUME_TEMP", 70))
+GPU_COOL_MAX_S = float(os.environ.get("TEMPER_GPU_COOL_MAX_S", 900))  # never wait longer than this
+GPU_COOLDOWN_S = float(os.environ.get("TEMPER_COOLDOWN_S", 30))      # pause between steps / rounds
+
 
 @dataclass
 class Settings:

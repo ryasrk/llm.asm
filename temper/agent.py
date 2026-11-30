@@ -9,7 +9,7 @@ candidate worktree `ws`:
   edit_generator(old, new)      exact str_replace on scripts/gen_t2_ptx.py; `old` must occur once
   restore_generator()           back to the starting point (git checkout of the generator)
   run_unit_tests()              regenerate the PTX + scripts/test_ptx.py (bwrap, no network,
-                                under `flock -s ~/LLM/.gpu.lock`), compact PASS/FAIL summary
+                                under the GPU lock: `flock -s`, or exclusive with GPU_SERIAL), compact PASS/FAIL summary
   run_bench(kernel, rounds)     the A/B timing command of the prompt (bwrap, no network, under
                                 the exclusive `flock ~/LLM/.gpu.lock`), JSON summary
   write_notes(text)             TEMPER_NOTES.md
@@ -188,7 +188,7 @@ class Workspace:
     def run_unit_tests(self):
         lock = config.HOME / "LLM/.gpu.lock"
         script = (f"{config.PY} {config.GEN} > /tmp/k.inc || {{ echo 'GENERATOR FAILED'; exit 3; }}\n"
-                  f"flock -s {lock} {config.PY} scripts/test_ptx.py shared/kernels.ptx /tmp/k.inc")
+                  f"{config.FLOCK_SHARED} {lock} {config.PY} scripts/test_ptx.py shared/kernels.ptx /tmp/k.inc")
         rc, out, err = self.runner(script, 1800)
         lines = (out + "\n" + err).splitlines()
         fails = [ln.strip() for ln in lines if re.match(r"\s*FAIL\b", ln)]

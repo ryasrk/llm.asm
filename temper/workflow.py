@@ -856,6 +856,9 @@ def campaign(cfg_path, dry_run=False, runs=None, runner=None):
         before = {x.name for x in run_dirs(runs=runs)}
         cdir.mkdir(parents=True, exist_ok=True)
         args = _run_args(cfg, arm[0], arm[1], cap, supported)
+        if rnd and runner is None:
+            from .util import cooldown
+            cooldown()   # pause between rounds so the GPU is not loaded for hours without a break
         t0 = time.time()
         with open(cdir / f"round{rnd}.log", "w") as f:
             rc = (runner or _subprocess_runner)(args, f)
