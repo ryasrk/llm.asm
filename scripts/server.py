@@ -189,6 +189,12 @@ class JsonPrefix:
         return False
 
 
+# Hash of this file as loaded: clients that want to reuse a running server (asmcode, temper chat) compare
+# it with their own copy, so a server started from older code is never reused by mistake.
+with open(os.path.abspath(__file__), "rb") as _f:
+    SERVER_VERSION = __import__("hashlib").sha256(_f.read()).hexdigest()[:16]
+
+
 class EngineError(RuntimeError):
     pass
 
@@ -844,7 +850,8 @@ def make_handler(app):
             if self.path == "/health":
                 ok = all(e.alive() for e in app.pool.engines)
                 return self.send_json(200 if ok else 503, {"status": "ok" if ok else "degraded",
-                                                           "engines": len(app.pool.engines)})
+                                                           "engines": len(app.pool.engines),
+                                                           "server_version": SERVER_VERSION})
             if not self.authorized():
                 return
             if self.path == "/v1/models":
