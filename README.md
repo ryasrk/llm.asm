@@ -177,7 +177,7 @@ llm.asm/
 ├── LICENSE                        # MIT License
 ├── Makefile                       # Single build file: inference, os, os-iso, train, all, check
 ├── README.md                      # You are here
-├── docs/                          # ROADMAP.md (tasks + log), PRACTICES.md, temper.md, research/
+├── docs/                          # ROADMAP.md (tasks + log), PRACTICES.md, research/ (Temper harness: `harness` branch)
 ├── assets/
 │   ├── baremetal-vga.png          # QEMU KVM 80x25 VGA text-mode capture (EPYC 7642, 16 cores)
 │   └── proxmox-vm250-vga.png      # Real Proxmox VE 0 GB disk VM capture (Xeon E5-2670 v3, 12 cores)

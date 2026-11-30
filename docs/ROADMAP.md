@@ -1,7 +1,11 @@
 # llm.asm roadmap: research phase 2
 
 Planning doc for the work after the tensor-core prefill. How work is done: [PRACTICES.md](PRACTICES.md). Research behind each item:
-[research/2026-11-landscape.md](research/2026-11-landscape.md). Temper design: [temper.md](temper.md).
+[research/2026-11-landscape.md](research/2026-11-landscape.md). Temper design: `docs/temper.md` on the `harness` branch.
+
+Branches: `main` holds the inference engine (kernels, host, server) and this roadmap. The Temper
+harness lives on the `harness` branch (`temper/`, `docs/temper.md`, lessons); its kernel wins
+reach `main` only through `temper promote` plus a reviewed merge or cherry-pick.
 
 Status: `todo` · `doing` · `done` · `blocked` · `dropped`. Update the table and the log together.
 
@@ -34,7 +38,7 @@ Order agreed so far: R1 -> R2 -> R10 (Temper). The rest are candidates.
 | R7 | **Local RLM**: REPL-held document, recursive calls over several engines with prefix cache | todo | M | beats truncation on a long-document QA set; cost measured |
 | R8 | **Speculative decoding** with prompt-lookup / n-gram drafts verified by batched kernels | todo | M | greedy output identical; decode speedup on tool-output-heavy prompts |
 | R9 | **Grammar masks on the GPU** inside the device-chained argmax | todo | M | JSON mode keeps device chaining; tok/s vs current constrained path |
-| R10 | **Temper** self-evolving kernel harness ([temper.md](temper.md)) | doing | L | milestone 1: gate runner + A/B bench; reproduces a known manual win; never promotes a failing change |
+| R10 | **Temper** self-evolving kernel harness (`docs/temper.md`, `harness` branch) | doing | L | milestone 1: gate runner + A/B bench; reproduces a known manual win; never promotes a failing change |
 | R11 | Code-mode gateway (MCP tools as typed API, grammar-constrained code, sandbox) | todo | M | candidate |
 | R12 | KV document files (Cartridge-like precomputed KV per document) | todo | M | candidate; builds on R1 snapshots |
 | R13 | LoRA adapter support -> parametric memory (RPMem-style) | todo | L | candidate |
