@@ -51,6 +51,12 @@ from temper import agent, providers
 from temper.chat import (B, CYA, DIM, GRN, MAG, RED, RST, YEL, LocalServer, ask, choose, is_local, pick_model,
                          provider_menu, short, ungrounded_numbers)
 from temper.util import gpu_lock
+import temper.chat as _tchat
+
+from . import ui
+
+if ui.HAVE_PT:   # the shared model / provider menus become arrow-key pickers here
+    _tchat.choose, _tchat.ask = ui.choose, ui.ask_line
 
 SESSIONS = Path(os.environ.get("ASMCODE_SESSIONS", Path.home() / ".local/share/asmcode/sessions"))
 SETTINGS = Path(os.environ.get("ASMCODE_SETTINGS", Path.home() / ".config/asmcode/settings.json"))
@@ -291,7 +297,12 @@ def approve_tty(kind, title, detail):
             print(f"    {DIM}… {len(detail.splitlines()) - 80} more diff lines{RST}")
     else:
         print(f"    {B}$ {detail}{RST}")
-    a = ask("allow? y = yes, n = no, a = always for this session", "n")
+    keys = getattr(approve_tty, "keys", None)
+    if keys:
+        with keys.pause():
+            a = ui.ask_line("allow? y = yes, n = no, a = always for this session", "n")
+    else:
+        a = ui.ask_line("allow? y = yes, n = no, a = always for this session", "n")
     a = (a or "n").lower()
     return "always" if a.startswith("a") else "yes" if a.startswith("y") else "no"
 
@@ -377,10 +388,35 @@ class Code:
         self._events.append(line)
 
     # -- printing
-    def say(self, t):
+    def say(self, t, streamed=False):
+        """Agent text: rendered as markdown (unless it was already streamed) and logged for memory."""
         if t and t.strip():
-            print(f"{CYA}●{RST} " + textwrap.indent(t.strip(), "  ").lstrip())
+            if not streamed:
+                print(f"{CYA}●{RST}")
+                ui.render(t.strip())
             self.event(f"AGENT: {short(t, 1500)}")
+
+    def stream_start(self):
+        md, meter = ui.Markdown(), ui.Meter()
+        thought, started = [], [False]
+
+        def on(kind, d):
+            meter.tick(d)
+            if not started[0] and kind in ("text", "reasoning"):
+                started[0] = True
+                print(f"{CYA}●{RST}")
+            if kind == "text":
+                md.feed(d)
+            elif kind == "reasoning":
+                thought.append(d)
+                md.thinking("".join(thought)[-400:])
+        return md, meter, on
+
+    def speed(self, st):
+        self.last_speed = st
+        self.speeds = getattr(self, "speeds", []) + [st]
+        if st and st.get("tps") and (st.get("tokens") or 0) > 1:   # tool-call-only replies have no rate
+            print(f"  {ui.fmt_speed(st)}")
 
     def tool(self, name, what):
         print(f"  {MAG}⏵ {name}{RST} {DIM}{short(what, 160)}{RST}")
@@ -399,16 +435,31 @@ class Code:
         print(f"{DIM}  ${cost:.3f} this turn · ${self.cost:.2f} session · {steps} steps · {secs:.0f} s"
               + ("" if priced else " · price unknown") + RST)
 
+    def toolbar(self):
+        st = getattr(self, "last_speed", None)
+        sp = f"{st['tps']:.0f} tok/s" if st and st.get("tps") else "-"
+        mem = "mem on" if self.mem_on else "mem off"
+        return (f" {self.main}  {ui.GREY}│{ui.RST} {self.mode}  {ui.GREY}│{ui.RST} {mem}  {ui.GREY}│{ui.RST} "
+                f"${self.cost:.2f}  {ui.GREY}│{ui.RST} {ui.YELLOW}⚡{sp}{ui.RST}  {ui.GREY}│ / commands · "
+                f"Esc/Ctrl+C stop · Ctrl+C×2 exit{ui.RST}")
+
     # -- the turn
     def turn(self, msg):
         sp = providers.parse(self.main)
         self.event(f"USER: {short(msg, 1500)}")
         with open(self.dir / "transcript.jsonl", "a") as f:
             f.write(json.dumps({"t": time.time(), "user": msg, "main": self.main}) + "\n")
-        if sp.kind == "cli":
-            (self.claude_turn if sp.provider == "claude-code" else self.codex_turn)(msg, sp)
-        else:
-            self.api_turn(msg, sp)
+        with ui.StopKeys() as keys:
+            approve_tty.keys = keys
+            try:
+                if sp.kind == "cli":
+                    (self.claude_turn if sp.provider == "claude-code" else self.codex_turn)(msg, sp)
+                else:
+                    self.api_turn(msg, sp)
+            except KeyboardInterrupt:
+                print(f"\n{YEL}stopped{RST}")
+            finally:
+                approve_tty.keys = None
         self.save()
         self.feed_memory()
 
@@ -418,8 +469,13 @@ class Code:
         try:
             while steps < MAX_STEPS:
                 self.compact()
-                print(f"{DIM}  …{RST}", end="\r", flush=True)
-                r = providers.complete(sp, self.system(), self.messages, tools=TOOLS, max_tokens=16000)
+                md, meter, on = self.stream_start()
+                try:
+                    r = providers.complete(sp, self.system(), self.messages, tools=TOOLS, max_tokens=16000,
+                                           on_text=on)
+                finally:
+                    md.finish()
+                self.speed(meter.stats(r.usage.output or None))
                 steps += 1
                 spent += r.cost_usd
                 self.cost += r.cost_usd
@@ -427,7 +483,7 @@ class Code:
                 if sp.provider == "anthropic" and r.raw.get("content"):
                     m["provider_content"] = r.raw["content"]
                 self.messages.append(m)
-                self.say(r.text)
+                self.say(r.text, streamed=True)
                 if not r.tool_calls:
                     break
                 for c in r.tool_calls:
@@ -485,19 +541,20 @@ class Code:
         mem = f"\n\n[Session memory from earlier in this session]\n{self.memory_text}" if self.memory_text else ""
         return msg + mem
 
-    def claude_turn(self, msg, sp, grant=()):
+    def claude_turn(self, msg, sp, relay=False):
         """Claude Code cannot ask for approval in -p mode: a tool that needs it is refused and reported
         in `permission_denials`. We ask the user here instead and, on yes, resume the same session with
         exactly that permission (--allowedTools); 'always' keeps it for the rest of the session."""
         perm = {"ask": "default", "auto-edit": "acceptEdits", "yolo": "bypassPermissions"}[self.mode]
         cmd = ["claude", "-p", self._cli_prompt(msg, not self.cli_sid), "--model", sp.model or "opus",
-               "--permission-mode", perm, "--output-format", "stream-json", "--verbose"]
-        allowed = sorted(set(getattr(self, "cli_always", set())) | set(grant))
+               "--permission-mode", perm, "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+        allowed = sorted(getattr(self, "cli_always", set()))
         if allowed:
             cmd += ["--allowedTools", *allowed]
         if self.cli_sid:
             cmd += ["--resume", self.cli_sid]
         t0, cost, steps, denials = time.time(), 0.0, 0, []
+        cur = {"md": None, "meter": None, "out": None, "streamed": set(), "id": None}
         p = subprocess.Popen(cmd, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              stdin=subprocess.DEVNULL, start_new_session=True)
         try:
@@ -509,10 +566,33 @@ class Code:
                 if ev.get("session_id"):
                     self.cli_sid = ev["session_id"]
                 t = ev.get("type")
-                if t == "assistant":
+                if t == "stream_event":
+                    e = ev.get("event") or {}
+                    et = e.get("type")
+                    if et == "message_start":
+                        cur["id"] = (e.get("message") or {}).get("id")
+                        cur["md"], cur["meter"], cur["on"] = None, ui.Meter(), None
+                    elif et == "content_block_delta":
+                        d = e.get("delta") or {}
+                        if d.get("type") in ("text_delta", "thinking_delta"):
+                            if cur["md"] is None:
+                                cur["md"], _m, cur["on"] = self.stream_start()
+                                _m.t0 = cur["meter"].t0 if cur["meter"] else _m.t0
+                                cur["meter"] = _m
+                                cur["streamed"].add(cur["id"])
+                            cur["on"]("text" if d["type"] == "text_delta" else "reasoning",
+                                      d.get("text") or d.get("thinking") or "")
+                    elif et == "message_delta":
+                        cur["out"] = ((e.get("usage") or {}).get("output_tokens"))
+                    elif et == "message_stop" and cur["md"] is not None:
+                        cur["md"].finish()
+                        self.speed(cur["meter"].stats(cur["out"]))
+                        cur["md"] = None
+                elif t == "assistant":
+                    mid = (ev.get("message") or {}).get("id")
                     for c in ev.get("message", {}).get("content", []):
                         if c.get("type") == "text":
-                            self.say(c.get("text", ""))
+                            self.say(c.get("text", ""), streamed=mid in cur["streamed"])
                         elif c.get("type") == "tool_use":
                             i = c.get("input", {})
                             self.tool(c.get("name"), i.get("command") or i.get("file_path") or i.get("pattern")
@@ -538,10 +618,10 @@ class Code:
                 print(f"{RED}  claude: {short(err, 300)}{RST}")
         self.cost += cost
         self.footer(cost, steps, time.time() - t0)
-        if denials and not self.a.print and self.cli_sid and not grant:
+        if denials and not self.a.print and self.cli_sid and not relay:
             note = self._approve_denials(denials)
             if note:
-                self.claude_turn(note, sp, grant=("resumed",))
+                self.claude_turn(note, sp, relay=True)
 
     def _approve_denials(self, denials):
         """Claude Code was refused tool calls. Ask the user about each; an approved call is executed
@@ -638,8 +718,14 @@ class Code:
             p.wait()
             print(f"\n{YEL}stopped{RST}")
         if usage:
-            print(f"{DIM}  tokens in {usage.get('input_tokens', 0)} (cached {usage.get('cached_input_tokens', 0)}) · "
-                  f"out {usage.get('output_tokens', 0)} · {time.time() - t0:.0f} s · your Codex plan{RST}")
+            out_t = int(usage.get("output_tokens") or 0) + int(usage.get("reasoning_output_tokens") or 0)
+            secs = time.time() - t0
+            st = {"tokens": out_t, "tps": out_t / secs if secs > 0.05 else None, "ttft": None, "secs": secs,
+                  "estimated": False}
+            self.last_speed = st
+            print(f"  {ui.YELLOW}⚡ ~{st['tps'] or 0:.0f} tok/s{ui.RST}{ui.GREY} over the whole turn (Codex reports no "
+                  f"per-token timing) · in {usage.get('input_tokens', 0)} (cached {usage.get('cached_input_tokens', 0)})"
+                  f" · out {out_t} · {secs:.0f} s · your Codex plan{ui.RST}")
         elif p.returncode not in (0, None, -2):
             print(f"{RED}  codex exited {p.returncode}: {short(p.stderr.read(), 300)}{RST}")
 
@@ -786,16 +872,24 @@ def main(argv=None):
         s.wait_memory(60)
         return 0
     print(f"{B}asmcode{RST} · {root} · {s.main} · mode {s.mode} · memory {s.mem_spec if s.mem_on else 'off'}"
-          + (f" · resumed {s.id}" if sid else "") + f"\n{HELP}\n")
+          + (f" · resumed {s.id}" if sid else "")
+          + f"\n{DIM}type / for commands · Esc or Ctrl+C stops the agent · Ctrl+C twice exits{RST}\n")
+    prompt = ui.Prompt(SESSIONS.parent / "history", s.toolbar,
+                       {"/model": lambda: [x for x in (s.main, prefs().get("main")) if x]})
+    last_cc = 0.0
     try:
         while True:
             try:
-                msg = input(f"{B}>{RST} ").strip()
+                msg = prompt.ask()
             except EOFError:
                 break
-            except KeyboardInterrupt:
-                print()
+            if msg is None:                                   # Ctrl+C on an empty line
+                if time.time() - last_cc < 2.0:
+                    break
+                last_cc = time.time()
+                print(f"{DIM}  (Ctrl+C again to exit){RST}")
                 continue
+            msg = msg.strip()
             if not msg:
                 continue
             cmd, _, arg = msg.partition(" ")
@@ -803,7 +897,7 @@ def main(argv=None):
             if cmd in ("/quit", "/exit", "/q"):
                 break
             elif cmd == "/help":
-                print(HELP)
+                print(ui.help_text())
             elif cmd == "/model":
                 spec = arg or pick_model(s.dir, "main", clis=CLIS)
                 if spec:

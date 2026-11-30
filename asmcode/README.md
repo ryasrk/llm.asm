@@ -12,6 +12,20 @@ asmcode -p "fix the failing test" --mode auto-edit     # one shot
 
 The launcher `~/.local/bin/asmcode` runs `python -m asmcode` from the `harness` branch checkout.
 
+## Terminal UI
+
+- Replies **stream** as they are generated and render as **markdown** (headings, lists, bold /
+  italic / `code`, fenced code blocks, quotes, tables, links); reasoning shows as a dim live line.
+- After each reply: `⚡ tok/s · tokens · first token` (output tokens over generation time; Codex
+  reports no per-token timing, so its rate is over the whole turn). The status bar shows model,
+  mode, memory, spend and the last speed.
+- Type `/` for the command menu (with descriptions), Tab completes commands and their arguments,
+  ↑ recalls history (`~/.local/share/asmcode/history`); pickers (`/model`, `/provider`) use the arrow keys.
+- **Esc** or **Ctrl+C** stops the agent's turn (the conversation continues). At the prompt Esc
+  clears the line, Ctrl+C clears it and twice on an empty line exits; Ctrl+D exits.
+- Needs `prompt_toolkit` (pinned 3.0.52 in `~/LLM/.venv`); without it asmcode falls back to plain
+  input and numbered menus.
+
 ## Models
 
 `/model` picks the main model (remembered); `/provider` manages where models come from.

@@ -254,6 +254,126 @@ def _http(method, url, headers, body=None, timeout=300.0, retries=5, backoff=2.0
     raise ProviderError(f"{url}: giving up after {retries + 1} attempts: {last}")
 
 
+def _sse(url, headers, body, timeout, retries, backoff):
+    """POST with stream=true; yields each SSE `data:` payload as parsed JSON. Retries (429 / 5xx /
+    network) only before the first byte; errors map to ProviderError like _http."""
+    data = json.dumps(body).encode()
+    hdr = {"content-type": "application/json", "accept": "text/event-stream", "user-agent": USER_AGENT, **headers}
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=data, headers=hdr, method="POST")
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+            break
+        except urllib.error.HTTPError as e:
+            txt = e.read().decode("utf-8", "replace")[:1000] if e.fp else ""
+            st = e.code
+            if st in (401, 402, 403) or "insufficient_quota" in txt:
+                raise ProviderError(f"{url}: HTTP {st}: {txt[:400]}", status=st, fatal=True)
+            if st in (408, 409, 429, 500, 502, 503, 504, 529) and attempt < retries:
+                time.sleep(min(backoff * 2 ** attempt, 60.0))
+                continue
+            raise ProviderError(f"{url}: HTTP {st}: {txt[:600]}", status=st)
+        except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
+            if attempt < retries:
+                time.sleep(min(backoff * 2 ** attempt, 60.0))
+                continue
+            raise ProviderError(f"{url}: network error: {type(e).__name__}: {e}")
+    try:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                return
+            try:
+                yield json.loads(payload)
+            except ValueError:
+                continue
+    finally:
+        resp.close()
+
+
+def _openai_stream(events, on_text):
+    """Chat-completions chunks -> the non-streaming response shape (choices[0].message, usage)."""
+    text, reasoning, calls, usage, finish, rid = [], [], {}, {}, None, None
+    for ev in events:
+        if ev.get("error"):
+            raise ProviderError(f"stream error: {json.dumps(ev['error'])[:400]}")
+        rid = rid or ev.get("id")
+        if ev.get("usage"):
+            usage = ev["usage"]
+        for ch in ev.get("choices") or []:
+            d = ch.get("delta") or {}
+            if d.get("content"):
+                text.append(d["content"])
+                on_text("text", d["content"])
+            r = d.get("reasoning_content") or d.get("reasoning")
+            if isinstance(r, str) and r:
+                reasoning.append(r)
+                on_text("reasoning", r)
+            for t in d.get("tool_calls") or []:
+                c = calls.setdefault(t.get("index", len(calls)), {"id": None, "name": "", "args": []})
+                c["id"] = t.get("id") or c["id"]
+                fn = t.get("function") or {}
+                c["name"] += fn.get("name") or ""
+                c["args"].append(fn.get("arguments") or "")
+                if fn.get("name"):
+                    on_text("tool", fn["name"])
+            finish = ch.get("finish_reason") or finish
+    msg = {"content": "".join(text)}
+    if calls:
+        msg["tool_calls"] = [{"id": c["id"] or f"call_{i}", "type": "function",
+                              "function": {"name": c["name"], "arguments": "".join(c["args"])}}
+                             for i, c in sorted(calls.items())]
+    return {"id": rid, "choices": [{"message": msg, "finish_reason": finish}], "usage": usage,
+            "reasoning": "".join(reasoning)}
+
+
+def _anthropic_stream(events, on_text):
+    """Messages-API stream events -> the non-streaming response shape (content blocks, usage)."""
+    blocks, usage, stop = {}, {}, None
+    for ev in events:
+        t = ev.get("type")
+        if t == "message_start":
+            usage.update((ev.get("message") or {}).get("usage") or {})
+        elif t == "content_block_start":
+            b = dict(ev.get("content_block") or {})
+            if b.get("type") == "tool_use":
+                b["_json"] = []
+                on_text("tool", b.get("name", ""))
+            blocks[ev.get("index", len(blocks))] = b
+        elif t == "content_block_delta":
+            b = blocks.setdefault(ev.get("index", 0), {"type": "text", "text": ""})
+            d = ev.get("delta") or {}
+            k = d.get("type")
+            if k == "text_delta":
+                b["text"] = b.get("text", "") + d.get("text", "")
+                on_text("text", d.get("text", ""))
+            elif k == "thinking_delta":
+                b["thinking"] = b.get("thinking", "") + d.get("thinking", "")
+                on_text("reasoning", d.get("thinking", ""))
+            elif k == "signature_delta":
+                b["signature"] = b.get("signature", "") + d.get("signature", "")
+            elif k == "input_json_delta":
+                b.setdefault("_json", []).append(d.get("partial_json", ""))
+        elif t == "message_delta":
+            stop = (ev.get("delta") or {}).get("stop_reason") or stop
+            usage.update(ev.get("usage") or {})
+        elif t == "error":
+            raise ProviderError(f"stream error: {json.dumps(ev.get('error'))[:400]}")
+    content = []
+    for _, b in sorted(blocks.items()):
+        if "_json" in b:
+            js = "".join(b.pop("_json"))
+            try:
+                b["input"] = json.loads(js) if js.strip() else {}
+            except ValueError:
+                b["input"] = {"_unparsed": js}
+        content.append(b)
+    return {"content": content, "usage": usage, "stop_reason": stop}
+
+
 def _settings():
     try:
         from . import config
@@ -300,9 +420,14 @@ def _anthropic(sp, system, messages, tools, max_tokens, temperature, opts):
         body["output_config"] = {"effort": opts["effort"]}
     # temperature: rejected by anthropic-version 2026-10-21 on every model, so it is not sent
     timeout, retries, backoff = _settings()
-    r = _http("POST", f"{sp.base_url}/messages", {"x-api-key": _key(sp), "anthropic-version": ANTHROPIC_VERSION},
-              body, timeout=opts.get("timeout", timeout), retries=opts.get("retries", retries),
-              backoff=opts.get("backoff", backoff))
+    hdr = {"x-api-key": _key(sp), "anthropic-version": ANTHROPIC_VERSION}
+    if opts.get("on_text"):
+        body["stream"] = True
+        r = _anthropic_stream(_sse(f"{sp.base_url}/messages", hdr, body, opts.get("timeout", timeout),
+                                   opts.get("retries", retries), opts.get("backoff", backoff)), opts["on_text"])
+    else:
+        r = _http("POST", f"{sp.base_url}/messages", hdr, body, timeout=opts.get("timeout", timeout),
+                  retries=opts.get("retries", retries), backoff=opts.get("backoff", backoff))
     text, calls = [], []
     for b in r.get("content") or []:
         if b.get("type") == "text":
@@ -350,8 +475,14 @@ def _openai(sp, system, messages, tools, max_tokens, temperature, opts):
     if sp.provider == "openrouter":
         hdr["x-title"] = "Temper"
     timeout, retries, backoff = _settings()
-    r = _http("POST", f"{sp.base_url}/chat/completions", hdr, body, timeout=opts.get("timeout", timeout),
-              retries=opts.get("retries", retries), backoff=opts.get("backoff", backoff))
+    if opts.get("on_text"):
+        body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
+        r = _openai_stream(_sse(f"{sp.base_url}/chat/completions", hdr, body, opts.get("timeout", timeout),
+                                opts.get("retries", retries), opts.get("backoff", backoff)), opts["on_text"])
+    else:
+        r = _http("POST", f"{sp.base_url}/chat/completions", hdr, body, timeout=opts.get("timeout", timeout),
+                  retries=opts.get("retries", retries), backoff=opts.get("backoff", backoff))
     if r.get("error"):  # some gateways answer 200 with an error object
         raise ProviderError(f"{sp}: {json.dumps(r['error'])[:500]}")
     ch = (r.get("choices") or [{}])[0]
@@ -380,7 +511,8 @@ def _openai(sp, system, messages, tools, max_tokens, temperature, opts):
 
 def complete(spec, system, messages, tools=None, max_tokens=4096, temperature=None, **opts):
     """One chat turn (see the module doc). Extra options: effort (reasoning effort, sent only when
-    given), timeout, retries, backoff."""
+    given), timeout, retries, backoff, extra_body, on_text(kind, delta) -> stream the reply over SSE
+    (kind: "text", "reasoning", "tool" = a tool call starts); the returned Reply is the same."""
     sp = parse(spec)
     if sp.kind != "api":
         raise ProviderError(f"{sp} is a CLI agent, not a chat API (use its proposer)")
