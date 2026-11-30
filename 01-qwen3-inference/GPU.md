@@ -170,6 +170,20 @@ Ternary-Bonsai-1.7B, RTX 5060 Laptop GPU (8 GB, sm_120) under WSL2. llama.cpp is
 
 Single-kernel timings on this laptop GPU vary a lot between runs; compare end-to-end numbers.
 
+**Sampling** (`--temp > 0`, the server's default 0.7 / top-p 0.8) runs on the GPU too: `sample_tp`
+follows `argmax` inside the CUDA graphs and keeps device-side token chaining. It is bit-exact with the
+CPU `sample_top_p` (same f32 operations in the same order, same xorshift64* stream: identical tokens
+for a seed, `scripts/test_ptx.py` checks 200 random cases). Decode tok/s, 256 tokens (2026-12-01):
+
+| | greedy | sampling, CPU (before) | sampling, GPU |
+|---|---:|---:|---:|
+| FP32 KV, short context | 384 | 302 | **367** |
+| int8 KV, short context | 375 | 287 | **357** |
+| int8 KV, 2.3K tokens of context | 322 | 251 | **309** |
+
+Requests with a repetition penalty or logprobs, `--dump-all-logits` and top-p >= 0.99999 still sample
+on the CPU from the full logits.
+
 KV cache variants (decode tok/s, same model and GPU):
 
 | KV cache | short context | 1,500 tokens | 8,000 tokens | KV memory per 4K context | PPL 20x512 / 2x4096 |

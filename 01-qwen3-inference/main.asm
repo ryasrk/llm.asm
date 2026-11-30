@@ -41,6 +41,7 @@ extern transformer_forward
 %ifdef GPU
 extern gpu_fetch_logits
 extern gpu_argmax_result
+extern gpu_sample_begin
 extern gpu_pipe_start
 extern gpu_pipe_next
 extern gpu_pipe_end
@@ -697,6 +698,21 @@ run_tokens:
     call    sys_openat_wr
     mov     [rel g_dump_all_fd], rax
 .dump_all_ready:
+%ifdef GPU
+    ; GPU sampling for this generation (bit-exact with sample_top_p): off for greedy,
+    ; host sampling (penalty / logprobs) and per-position logits (--dump-all-logits,
+    ; whose extra logits passes would advance the device RNG where the CPU does not)
+    vmovss  xmm0, [rel opt_temp]
+    vmovss  xmm1, [rel opt_topp]
+    mov     rdi, [rel opt_rng]
+    mov     esi, [rel g_host_sample]
+    cmp     qword [rel g_dump_all_fd], 0
+    jl      .gs_go
+    mov     esi, 1
+.gs_go:
+    call    gpu_sample_begin
+    mov     [rel g_dev_sample], eax
+%endif
     call    sys_clock_ns
     mov     [rel tm_prefill_start], rax
 
@@ -833,7 +849,10 @@ run_tokens:
     vmovss  xmm0, [rel opt_temp]
     vxorps  xmm1, xmm1, xmm1
     vucomiss xmm0, xmm1
-    ja      .forward_host
+    jbe     .chain_ok
+    cmp     dword [rel g_dev_sample], 0 ; sampling: chained only when it runs on the GPU
+    je      .forward_host
+.chain_ok:
     cmp     dword [rel g_host_sample], 0 ; penalty / logprobs need host logits
     jne     .forward_host
     cmp     dword [rsp + 4], 0          ; pipeline already running?
@@ -852,6 +871,10 @@ run_tokens:
 .pipe_next:
     call    gpu_pipe_next
     mov     r14, rax
+    cmp     dword [rel g_dev_sample], 0
+    je      .pn_step_done
+    call    rng_step                    ; host copy of the RNG follows the consumed tokens
+.pn_step_done:
     inc     r13
     jmp     .decode_lp
 .forward_host:
@@ -1114,6 +1137,11 @@ pick_next_token:
 %endif
 .sample:
 %ifdef GPU
+    cmp     dword [rel g_dev_sample], 0
+    je      .host_sample
+    call    rng_step                    ; keep opt_rng = the device RNG for consumed tokens
+    jmp     gpu_argmax_result           ; sampled on the GPU (sample_tp)
+.host_sample:
     sub     rsp, 8
     call    gpu_fetch_logits
     add     rsp, 8
@@ -1126,6 +1154,24 @@ pick_next_token:
     vmovss  xmm1, [rel opt_topp]
     lea     rcx, [rel opt_rng]
     jmp     sample_top_p
+
+; ----------------------------------------------------------------------------
+; rng_step: advance opt_rng by one xorshift64* step (the state update of
+; sample_top_p), so the host copy tracks the RNG the GPU sampler consumed.
+; ----------------------------------------------------------------------------
+rng_step:
+    mov     rax, [rel opt_rng]
+    mov     rdx, rax
+    shr     rdx, 12
+    xor     rax, rdx
+    mov     rdx, rax
+    shl     rdx, 25
+    xor     rax, rdx
+    mov     rdx, rax
+    shr     rdx, 27
+    xor     rax, rdx
+    mov     [rel opt_rng], rax
+    ret
 
 ; ----------------------------------------------------------------------------
 ; rax = build_prompt_with_system(same args as tok_build_chat_prompt)
@@ -1277,6 +1323,7 @@ g_host_sample:    resd 1
 g_stop_reason:    resd 1
 g_dump_all_fd:    resq 1
 opt_rng:          resq 1
+g_dev_sample:     resd 1                ; 1: this generation samples on the GPU
 g_chat_pos:       resq 1
 opt_temp:         resd 1
 opt_topp:         resd 1

@@ -10,7 +10,13 @@
 ;   void gpu_forward(tok, pos, compute_logits) : same contract as
 ;                              transformer_forward, except that logits stay on
 ;                              the GPU: the greedy token is computed on-device
-;   uint64 gpu_argmax_result() : greedy token of the last logits pass
+;   uint64 gpu_argmax_result() : token of the last logits pass (greedy, or sampled
+;                              on the GPU after gpu_sample_begin enabled it)
+;   int gpu_sample_begin(xmm0 temp, xmm1 topp, rdi rng, esi host) : per generation;
+;                              uploads {1/temp, 1-topp, enable, rng} for sample_tp,
+;                              which runs after argmax (also in the graphs) and replaces
+;                              the token when enabled. Returns enable. Bit-exact with
+;                              the CPU sample_top_p (same float ops, same xorshift64*).
 ;   void gpu_fetch_logits()    : copy full logits into CTX_BUF_LOGITS (pinned),
 ;                              only when sampling / dumping needs them
 ;   gpu_pipe_start(tok, pos, limit) / gpu_pipe_next() / gpu_pipe_end():
@@ -92,6 +98,7 @@ global gpu_init
 global gpu_forward
 global gpu_fetch_logits
 global gpu_argmax_result
+global gpu_sample_begin
 global gpu_pipe_start
 global gpu_pipe_next
 global gpu_pipe_end
@@ -124,7 +131,8 @@ global gpu_prefill
 %define K_ATTNTCQ   23
 %define K_ATTNTCQ8  24
 %define K_GLU       25
-%define N_KERNELS   26
+%define K_SAMPLE    26
+%define N_KERNELS   27
 
 %define N_KPARAMS   16
 %define RING_SLOTS  32768               ; pinned {tok,pos} slots, indexed by pos (max context)
@@ -621,6 +629,25 @@ gpu_init:
     call    cuMemAllocHost_v2
     CK      15
     DALLOC  g_dargmax, 64
+    ; GPU sampling: config {1/temp, 1-topp, enable, rng} + two vocab-sized scratch arrays
+    DALLOC  g_dscfg, 32
+    mov     r12, [rbx + CTX_VOCAB_SIZE]
+    shl     r12, 2
+    DALLOC  g_dsp, r12
+    DALLOC  g_dsidx, r12
+    lea     rdi, [g_pin_scfg]
+    mov     esi, 64
+    call    cuMemAllocHost_v2
+    CK      15
+    mov     rdi, [g_pin_scfg]           ; enable = 0 until gpu_sample_begin
+    xor     eax, eax
+    mov     ecx, 8
+    rep     stosq
+    mov     rdi, [g_dscfg]
+    mov     rsi, [g_pin_scfg]
+    mov     edx, 32
+    call    cuMemcpyHtoD_v2
+    CK      16
     lea     rdi, [g_pipe_ring]
     mov     esi, PIPE_SLOTS * 8
     call    cuMemAllocHost_v2
@@ -973,6 +1000,13 @@ gpu_prefill:
     KPM     1, [rbx + CTX_VOCAB_SIZE]
     KPM     2, [g_dargmax]
     LAUNCH  K_ARGMAX, 1, 1024
+    KPM     0, [g_dlogits]
+    KPM     1, [rbx + CTX_VOCAB_SIZE]
+    KPM     2, [g_dscfg]
+    KPM     3, [g_dargmax]
+    KPM     4, [g_dsp]
+    KPM     5, [g_dsidx]
+    LAUNCH  K_SAMPLE, 1, 1024           ; no-op unless gpu_sample_begin enabled sampling
     mov     rdi, [g_pin_am]
     mov     rsi, [g_dargmax]
     mov     edx, 4
@@ -1481,6 +1515,43 @@ gpu_pipe_end:
     ret
 
 ; ----------------------------------------------------------------------------
+; int gpu_sample_begin(xmm0 = temp, xmm1 = topp, rdi = rng state, esi = host) -> eax
+; Per generation: enable GPU sampling when temp > 0, no host sampling is needed
+; (penalty / logprobs / per-position logits) and 1 - topp > 1e-5 (otherwise the
+; CPU path samples the full CDF). Uploads the config synchronously (the stream is
+; idle between generations). Same float ops as sample_top_p: inv = 1/temp, 1-topp.
+; ----------------------------------------------------------------------------
+gpu_sample_begin:
+    push    rbx
+    mov     rbx, [g_pin_scfg]
+    xor     eax, eax
+    test    esi, esi
+    jnz     .set
+    vxorps  xmm2, xmm2, xmm2
+    vucomiss xmm0, xmm2
+    jbe     .set                        ; greedy
+    vmovss  xmm3, [f_one]
+    vsubss  xmm4, xmm3, xmm1            ; 1 - topp
+    vucomiss xmm4, [f_tiny_g]
+    jbe     .set                        ; full-CDF sampling stays on the CPU
+    vdivss  xmm3, xmm3, xmm0            ; 1 / temp
+    vmovss  [rbx], xmm3
+    vmovss  [rbx + 4], xmm4
+    mov     [rbx + 16], rdi
+    mov     eax, 1
+.set:
+    mov     [rbx + 8], eax
+    mov     [g_dev_sample], eax
+    mov     rdi, [g_dscfg]
+    mov     rsi, rbx
+    mov     edx, 24
+    call    cuMemcpyHtoD_v2
+    CK      17
+    mov     eax, [g_dev_sample]
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; uint64 gpu_argmax_result(void) — greedy token from the last logits pass
 ; ----------------------------------------------------------------------------
 gpu_argmax_result:
@@ -1645,6 +1716,13 @@ gpu_enqueue:
     KPM     1, [rbx + CTX_VOCAB_SIZE]
     KPM     2, [g_dargmax]
     LAUNCH  K_ARGMAX, 1, 1024
+    KPM     0, [g_dlogits]
+    KPM     1, [rbx + CTX_VOCAB_SIZE]
+    KPM     2, [g_dscfg]
+    KPM     3, [g_dargmax]
+    KPM     4, [g_dsp]
+    KPM     5, [g_dsidx]
+    LAUNCH  K_SAMPLE, 1, 1024           ; no-op unless gpu_sample_begin enabled sampling
     cmp     ebp, 2
     je      .advance
     mov     rdi, [g_pin_am]
@@ -2337,6 +2415,7 @@ section .rodata
 s_mv_geom:  db "matvec_t2q_geom", 0
 align 4
 f_one:      dd 1.0
+f_tiny_g:   dd 1.0e-5                   ; = shared/math.asm f_tiny (top-p cutoff for the full CDF)
 msg_err:    db "[asm-llm-gpu] CUDA error ", 0
 msg_shape90: db "[asm-llm-gpu] unsupported model: the GPU build needs an .asmbin v2 (fp16 scales)", 10, 0
 msg_shape91: db "[asm-llm-gpu] unsupported model: the GPU build needs head_dim 128 (use build/asm-llm on the CPU)", 10, 0
@@ -2372,12 +2451,14 @@ s_mma3:     db "matmul_t2q_mma3", 0
 s_attntcq:  db "attn_prefill_tcq", 0
 s_attntcq8: db "attn_prefill_tcq8", 0
 s_glu:      db "matmul_t2q_glu", 0
+s_sample:   db "sample_tp", 0
 align 8
 fn_names:   dq s_embed, s_rmsnorm, s_matvec, s_qkrope, s_attng, s_attnc, s_silu
             dq s_repack, s_mvt2q, s_embt2, s_argmax, s_rmsq, s_siluq, s_attncq, s_attng16, s_advance
             dq s_mmt2q, s_attnpf, s_quantq, s_kvq8, s_adec8, s_apf8
             dq s_mma3
             dq s_attntcq, s_attntcq8, s_glu
+            dq s_sample
 %ifdef PDL
 ptx_src:    incbin "kernels_pdl.ptx"            ; scripts/pdl_ptx.py (sm_90+, griddepcontrol)
 %else
@@ -2412,6 +2493,11 @@ g_pin_am:   resq 1
 g_dargmax:  resq 1
 g_logits_dirty: resd 2
 fn_handles: resq N_KERNELS
+g_dscfg:    resq 1
+g_dsp:      resq 1
+g_dsidx:    resq 1
+g_pin_scfg: resq 1
+g_dev_sample: resd 2
 kp:         resq N_KPARAMS
 kp_ptrs:    resq N_KPARAMS
 

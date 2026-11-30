@@ -717,3 +717,422 @@ AM_W2:
     st.global.v2.u32 [%rd1], {%r3, %r4};
     ret;
 }
+
+// ----------------------------------------------------------------------------
+// sample_tp: temperature + top-p sampling on the GPU, bit-exact with the CPU path
+// (shared/math.asm: sample_top_p -> softmax_avx2 -> fast_expf_avx2): the same IEEE
+// single-precision operations in the same order, the same xorshift64* stream.
+//   cfg: +0 f32 1/temp, +4 f32 1-topp, +8 u32 enable, +16 u64 rng state (advanced here)
+//   enable == 0 (greedy / host sampling): return, `out` keeps the argmax result.
+// Launched right after argmax (one block, 1024 threads), also inside the captured graphs.
+// Order-free passes (scale + max, exp + max) are coalesced; the softmax sum uses the CPU's
+// 8 AVX lanes in index order (staged through shared memory by the whole block); kept tokens are compacted in index order (contiguous chunks
+// per warp, ballot-ordered) and scanned by one thread, like the CPU loop.
+// P: n floats of scratch, Idx: n u32 of scratch.
+// ----------------------------------------------------------------------------
+.visible .entry sample_tp(.param .u64 pX, .param .u32 pN, .param .u64 pCfg, .param .u64 pOut,
+                          .param .u64 pP, .param .u64 pIdx)
+{
+    .reg .pred  %p<8>;
+    .reg .b32   %r<64>;
+    .reg .b64   %rd<48>;
+    .reg .f32   %f<64>;
+    .shared .align 4 .f32 smf[32];
+    .shared .align 16 .f32 sbuf[8192];          // 2 x 4096-float staging buffers (32 KB)
+    .shared .align 4 .f32 sbc[4];               // 0 max x, 1 inv_sum, 2 max e, 3 threshold
+    .shared .align 4 .u32 swt[64];              // warp totals (0..31) and warp offsets (32..63)
+
+    ld.param.u64    %rd1, [pX];
+    ld.param.u32    %r1, [pN];
+    ld.param.u64    %rd2, [pCfg];
+    ld.param.u64    %rd3, [pOut];
+    ld.param.u64    %rd4, [pP];
+    ld.param.u64    %rd5, [pIdx];
+    ld.global.u32   %r2, [%rd2+8];
+    setp.eq.u32     %p1, %r2, 0;
+    @%p1 ret;
+    ld.global.f32   %f1, [%rd2];                // 1/temp
+    ld.global.f32   %f2, [%rd2+4];              // 1 - topp
+    mov.u32         %r3, %tid.x;
+    mov.u32         %r4, %ntid.x;
+    and.b32         %r40, %r3, 31;              // lane
+    shr.u32         %r41, %r3, 5;               // warp
+    shr.u32         %r42, %r4, 5;               // nwarps
+
+    // ---- pass A: x = logit * (1/temp) -> P, max x (coalesced)
+    mov.f32         %f3, 0fFF800000;
+    mov.u32         %r8, %r3;
+SA_LP:
+    setp.ge.u32     %p1, %r8, %r1;
+    @%p1 bra        SA_RED;
+    mul.wide.u32    %rd6, %r8, 4;
+    add.u64         %rd7, %rd1, %rd6;
+    ld.global.f32   %f4, [%rd7];
+    mul.rn.f32      %f4, %f4, %f1;
+    add.u64         %rd8, %rd4, %rd6;
+    st.global.f32   [%rd8], %f4;
+    max.f32         %f3, %f3, %f4;
+    add.u32         %r8, %r8, %r4;
+    bra             SA_LP;
+SA_RED:
+    mov.u32         %r9, 16;
+SA_W:
+    shfl.sync.bfly.b32 %f5, %f3, %r9, 31, -1;
+    max.f32         %f3, %f3, %f5;
+    shr.u32         %r9, %r9, 1;
+    setp.ne.u32     %p1, %r9, 0;
+    @%p1 bra        SA_W;
+    mov.u64         %rd9, smf;
+    mul.wide.u32    %rd10, %r41, 4;
+    add.u64         %rd10, %rd9, %rd10;
+    setp.eq.u32     %p1, %r40, 0;
+    @%p1 st.shared.f32 [%rd10], %f3;
+    bar.sync        0;
+    setp.ne.u32     %p1, %r41, 0;
+    @%p1 bra        SA_WAIT;
+    mov.f32         %f3, 0fFF800000;
+    setp.lt.u32     %p2, %r40, %r42;
+    mul.wide.u32    %rd11, %r40, 4;
+    add.u64         %rd11, %rd9, %rd11;
+    @%p2 ld.shared.f32 %f3, [%rd11];
+    mov.u32         %r9, 16;
+SA_W2:
+    shfl.sync.bfly.b32 %f5, %f3, %r9, 31, -1;
+    max.f32         %f3, %f3, %f5;
+    shr.u32         %r9, %r9, 1;
+    setp.ne.u32     %p1, %r9, 0;
+    @%p1 bra        SA_W2;
+    setp.eq.u32     %p1, %r40, 0;
+    @%p1 st.shared.f32 [sbc], %f3;
+SA_WAIT:
+    bar.sync        0;
+    ld.shared.f32   %f6, [sbc];                 // M = max x
+
+    // ---- pass B: e = fast_expf(x - M) -> P, max e (coalesced)
+    mov.f32         %f7, 0fFF800000;
+    mov.u32         %r8, %r3;
+SB_LP:
+    setp.ge.u32     %p1, %r8, %r1;
+    @%p1 bra        SB_RED;
+    mul.wide.u32    %rd6, %r8, 4;
+    add.u64         %rd8, %rd4, %rd6;
+    ld.global.f32   %f8, [%rd8];
+    sub.rn.f32      %f8, %f8, %f6;
+    // fast_expf_avx2: clamp, k = rne(y*log2e), Cody-Waite, Horner deg 6, * 2^k, flush < lo
+    setp.ge.f32     %p3, %f8, 0fC2AEAC50;       // mask = (y >= exp_lo)
+    max.f32         %f9, %f8, 0fC2AEAC50;
+    min.f32         %f9, %f9, 0f42B0C0A5;
+    mul.rn.f32      %f10, %f9, 0f3FB8AA3B;
+    cvt.rni.f32.f32 %f10, %f10;                 // k (float)
+    cvt.rni.s32.f32 %r10, %f10;                 // k (int)
+    neg.f32         %f11, %f10;
+    fma.rn.f32      %f9, %f11, 0f3F318000, %f9; // r = y - k*ln2_hi
+    fma.rn.f32      %f9, %f11, 0fB95E8083, %f9; // r -= k*ln2_lo
+    mov.f32         %f12, 0f3AB60B61;           // c6
+    fma.rn.f32      %f12, %f12, %f9, 0f3C088889;
+    fma.rn.f32      %f12, %f12, %f9, 0f3D2AAAAB;
+    fma.rn.f32      %f12, %f12, %f9, 0f3E2AAAAB;
+    fma.rn.f32      %f12, %f12, %f9, 0f3F000000;
+    fma.rn.f32      %f12, %f12, %f9, 0f3F800000;
+    fma.rn.f32      %f12, %f12, %f9, 0f3F800000;
+    add.s32         %r11, %r10, 127;
+    shl.b32         %r11, %r11, 23;
+    mov.b32         %f13, %r11;
+    mul.rn.f32      %f12, %f12, %f13;
+    selp.f32        %f12, %f12, 0f00000000, %p3;
+    st.global.f32   [%rd8], %f12;
+    max.f32         %f7, %f7, %f12;
+    add.u32         %r8, %r8, %r4;
+    bra             SB_LP;
+SB_RED:
+    mov.u32         %r9, 16;
+SB_W:
+    shfl.sync.bfly.b32 %f5, %f7, %r9, 31, -1;
+    max.f32         %f7, %f7, %f5;
+    shr.u32         %r9, %r9, 1;
+    setp.ne.u32     %p1, %r9, 0;
+    @%p1 bra        SB_W;
+    setp.eq.u32     %p1, %r40, 0;
+    @%p1 st.shared.f32 [%rd10], %f7;
+    bar.sync        0;
+
+    // ---- warp 0: max e (the other warps go straight to staging)
+    setp.ne.u32     %p1, %r41, 0;
+    @%p1 bra        SC_STAGE;
+    mov.f32         %f7, 0fFF800000;
+    setp.lt.u32     %p2, %r40, %r42;
+    @%p2 ld.shared.f32 %f7, [%rd11];
+    mov.u32         %r9, 16;
+SB_W2:
+    shfl.sync.bfly.b32 %f5, %f7, %r9, 31, -1;
+    max.f32         %f7, %f7, %f5;
+    shr.u32         %r9, %r9, 1;
+    setp.ne.u32     %p1, %r9, 0;
+    @%p1 bra        SB_W2;
+SC_STAGE:
+    // ---- softmax sum in the CPU's order: lanes 0..7 of warp 0 keep the 8 AVX accumulators
+    // (s_j = sum_m e[8m + j], sequential). The block stages P through two 4096-float shared
+    // buffers: warps 1.. load chunk c+1 (coalesced) while warp 0 adds chunk c from shared memory.
+    mov.f32         %f14, 0f00000000;
+    shr.u32         %r12, %r1, 3;               // n8
+    shl.b32         %r43, %r12, 3;              // 8 * n8: the 8-wide part
+    mov.u64         %rd37, sbuf;
+    mov.u32         %r44, 0;                    // chunk start
+    mov.u32         %r45, 0;                    // buffer (0 / 1)
+    mov.u32         %r47, %r3;                  // chunk 0: every thread loads
+SCH_PRE:
+    setp.ge.u32     %p1, %r47, 4096;
+    @%p1 bra        SCH_PRE_DONE;
+    setp.ge.u32     %p1, %r47, %r43;
+    @%p1 bra        SCH_PRE_DONE;
+    mul.wide.u32    %rd6, %r47, 4;
+    add.u64         %rd8, %rd4, %rd6;
+    ld.global.f32   %f15, [%rd8];
+    add.u64         %rd38, %rd37, %rd6;
+    st.shared.f32   [%rd38], %f15;
+    add.u32         %r47, %r47, %r4;
+    bra             SCH_PRE;
+SCH_PRE_DONE:
+    barrier.sync    0;
+SCH_LP:
+    setp.ge.u32     %p1, %r44, %r43;
+    @%p1 bra        SCH_DONE;
+    add.u32         %r46, %r44, 4096;           // next chunk start
+    xor.b32         %r48, %r45, 1;
+    mul.wide.u32    %rd39, %r45, 16384;
+    add.u64         %rd39, %rd37, %rd39;        // current buffer
+    setp.lt.u32     %p2, %r3, 32;
+    @%p2 bra        SCH_SUM;
+    // loaders (warps 1..): next chunk -> other buffer
+    mul.wide.u32    %rd40, %r48, 16384;
+    add.u64         %rd40, %rd37, %rd40;
+    sub.u32         %r47, %r3, 32;
+    sub.u32         %r49, %r4, 32;              // loader threads
+SCH_LD:
+    setp.ge.u32     %p1, %r47, 4096;
+    @%p1 bra        SCH_SYNC;
+    add.u32         %r50, %r46, %r47;
+    setp.ge.u32     %p1, %r50, %r43;
+    @%p1 bra        SCH_SYNC;
+    mul.wide.u32    %rd6, %r50, 4;
+    add.u64         %rd8, %rd4, %rd6;
+    ld.global.f32   %f15, [%rd8];
+    mul.wide.u32    %rd41, %r47, 4;
+    add.u64         %rd41, %rd40, %rd41;
+    st.shared.f32   [%rd41], %f15;
+    add.u32         %r47, %r47, %r49;
+    bra             SCH_LD;
+SCH_SUM:
+    setp.ge.u32     %p1, %r40, 8;
+    @%p1 bra        SCH_SYNC;
+    sub.u32         %r51, %r43, %r44;
+    min.u32         %r51, %r51, 4096;
+    shr.u32         %r51, %r51, 3;              // m values in this chunk
+    mul.wide.u32    %rd42, %r40, 4;
+    add.u64         %rd42, %rd39, %rd42;        // &buf[lane]
+    mov.u32         %r52, 0;
+    and.b32         %r53, %r51, 0xFFFFFFF8;
+SCH_S8:
+    setp.ge.u32     %p1, %r52, %r53;
+    @%p1 bra        SCH_S1;
+    ld.shared.f32   %f15, [%rd42];
+    ld.shared.f32   %f16, [%rd42+32];
+    ld.shared.f32   %f17, [%rd42+64];
+    ld.shared.f32   %f18, [%rd42+96];
+    ld.shared.f32   %f19, [%rd42+128];
+    ld.shared.f32   %f20, [%rd42+160];
+    ld.shared.f32   %f21, [%rd42+192];
+    ld.shared.f32   %f22, [%rd42+224];
+    add.rn.f32      %f14, %f14, %f15;
+    add.rn.f32      %f14, %f14, %f16;
+    add.rn.f32      %f14, %f14, %f17;
+    add.rn.f32      %f14, %f14, %f18;
+    add.rn.f32      %f14, %f14, %f19;
+    add.rn.f32      %f14, %f14, %f20;
+    add.rn.f32      %f14, %f14, %f21;
+    add.rn.f32      %f14, %f14, %f22;
+    add.u64         %rd42, %rd42, 256;
+    add.u32         %r52, %r52, 8;
+    bra             SCH_S8;
+SCH_S1:
+    setp.ge.u32     %p1, %r52, %r51;
+    @%p1 bra        SCH_SYNC;
+    ld.shared.f32   %f15, [%rd42];
+    add.rn.f32      %f14, %f14, %f15;
+    add.u64         %rd42, %rd42, 32;
+    add.u32         %r52, %r52, 1;
+    bra             SCH_S1;
+SCH_SYNC:
+    barrier.sync    0;
+    mov.u32         %r44, %r46;
+    mov.u32         %r45, %r48;
+    bra             SCH_LP;
+SCH_DONE:
+    setp.ne.u32     %p1, %r41, 0;
+    @%p1 bra        SC_WAIT;
+SC_LANES:
+    // vextractf128 + vaddps: t_k = s_k + s_(k+4); vhaddps x2: (t0+t1) + (t2+t3)
+    mov.u32         %r15, 4;
+    shfl.sync.down.b32 %f19, %f14, %r15, 31, -1;
+    add.rn.f32      %f20, %f14, %f19;           // lane k<4: t_k
+    mov.u32         %r15, 1;
+    shfl.sync.down.b32 %f21, %f20, %r15, 31, -1;
+    add.rn.f32      %f22, %f20, %f21;           // lane 0: t0+t1, lane 2: t2+t3
+    mov.u32         %r15, 2;
+    shfl.sync.down.b32 %f23, %f22, %r15, 31, -1;
+    setp.ne.u32     %p1, %r40, 0;
+    @%p1 bra        SC_WAIT;
+    add.rn.f32      %f24, %f22, %f23;           // sum of the 8-wide part
+    // scalar tail i = 8*n8 .. n-1, in order
+    shl.b32         %r16, %r12, 3;
+SC_TAIL:
+    setp.ge.u32     %p1, %r16, %r1;
+    @%p1 bra        SC_NORM;
+    mul.wide.u32    %rd13, %r16, 4;
+    add.u64         %rd13, %rd4, %rd13;
+    ld.global.f32   %f15, [%rd13];
+    add.rn.f32      %f24, %f24, %f15;
+    add.u32         %r16, %r16, 1;
+    bra             SC_TAIL;
+SC_NORM:
+    div.rn.f32      %f25, 0f3F800000, %f24;     // inv_sum = 1 / sum
+    mul.rn.f32      %f26, %f7, %f25;            // max p = max e * inv_sum (monotonic)
+    mul.rn.f32      %f26, %f26, %f2;            // threshold = max p * 1.0 * (1 - topp)
+    st.shared.f32   [sbc+4], %f25;
+    st.shared.f32   [sbc+12], %f26;
+SC_WAIT:
+    barrier.sync    0;
+    ld.shared.f32   %f25, [sbc+4];
+    ld.shared.f32   %f26, [sbc+12];
+
+    // ---- pass C: kept = (p >= threshold). Warp w owns the contiguous slice [w*cw, (w+1)*cw)
+    // (cw = ceil(n/nwarps) rounded up to 32) and walks it 32 at a time (coalesced); ballot +
+    // popc place each kept index in order into Idx[w*cw ...]; swt[w] = the warp's count.
+    add.u32         %r17, %r1, %r42;
+    sub.u32         %r17, %r17, 1;
+    div.u32         %r17, %r17, %r42;
+    add.u32         %r17, %r17, 31;
+    and.b32         %r17, %r17, 0xFFFFFFE0;     // cw
+    mul.lo.u32      %r18, %r41, %r17;           // slice start
+    add.u32         %r19, %r18, %r17;
+    min.u32         %r19, %r19, %r1;            // slice end
+    mov.u32         %r20, 0;                    // kept so far in this slice
+    mov.u32         %r33, 1;
+    shl.b32         %r33, %r33, %r40;
+    sub.u32         %r33, %r33, 1;              // lanes below this one
+    mul.wide.u32    %rd34, %r18, 4;
+    add.u64         %rd34, %rd5, %rd34;         // &Idx[slice start]
+    mov.u32         %r8, %r18;
+SCC_LP:
+    setp.ge.u32     %p1, %r8, %r19;
+    @%p1 bra        SCC_DONE;
+    add.u32         %r34, %r8, %r40;
+    setp.lt.u32     %p2, %r34, %r19;
+    mov.f32         %f27, 0fFF800000;
+    mul.wide.u32    %rd6, %r34, 4;
+    add.u64         %rd8, %rd4, %rd6;
+    @%p2 ld.global.f32 %f27, [%rd8];
+    mul.rn.f32      %f27, %f27, %f25;
+    setp.ge.f32     %p3, %f27, %f26;
+    and.pred        %p3, %p3, %p2;
+    vote.sync.ballot.b32 %r35, %p3, -1;
+    and.b32         %r36, %r35, %r33;
+    popc.b32        %r36, %r36;
+    add.u32         %r36, %r36, %r20;
+    mul.wide.u32    %rd17, %r36, 4;
+    add.u64         %rd17, %rd34, %rd17;
+    @%p3 st.global.u32 [%rd17], %r34;
+    popc.b32        %r35, %r35;
+    add.u32         %r20, %r20, %r35;
+    add.u32         %r8, %r8, 32;
+    bra             SCC_LP;
+SCC_DONE:
+    mov.u64         %rd32, swt;
+    mul.wide.u32    %rd16, %r41, 4;
+    add.u64         %rd16, %rd32, %rd16;
+    setp.eq.u32     %p1, %r40, 0;
+    @%p1 st.shared.u32 [%rd16], %r20;
+    bar.sync        0;
+    setp.ne.u32     %p1, %r3, 0;
+    @%p1 ret;
+
+    // ---- thread 0: kept sum, xorshift64*, CDF over the kept tokens in index order
+    // kept sum over the warps' slices in order (= index order)
+    mov.f32         %f28, 0f00000000;
+    mov.u32         %r37, 0;                    // warp
+SK_W:
+    setp.ge.u32     %p1, %r37, %r42;
+    @%p1 bra        SK_DONE;
+    mul.wide.u32    %rd35, %r37, 4;
+    add.u64         %rd35, %rd32, %rd35;
+    ld.shared.u32   %r25, [%rd35];              // count of warp r37
+    mul.lo.u32      %r38, %r37, %r17;
+    mul.wide.u32    %rd36, %r38, 4;
+    add.u64         %rd36, %rd5, %rd36;         // &Idx[slice start]
+    mov.u32         %r26, 0;
+SK_LP:
+    setp.ge.u32     %p1, %r26, %r25;
+    @%p1 bra        SK_WN;
+    mul.wide.u32    %rd18, %r26, 4;
+    add.u64         %rd18, %rd36, %rd18;
+    ld.global.u32   %r27, [%rd18];
+    mul.wide.u32    %rd19, %r27, 4;
+    add.u64         %rd19, %rd4, %rd19;
+    ld.global.f32   %f29, [%rd19];
+    mul.rn.f32      %f29, %f29, %f25;
+    add.rn.f32      %f28, %f28, %f29;
+    add.u32         %r26, %r26, 1;
+    bra             SK_LP;
+SK_WN:
+    add.u32         %r37, %r37, 1;
+    bra             SK_W;
+SK_DONE:
+    ld.global.u64   %rd20, [%rd2+16];           // xorshift64*: x ^= x>>12, x<<25, x>>27
+    shr.b64         %rd21, %rd20, 12;
+    xor.b64         %rd20, %rd20, %rd21;
+    shl.b64         %rd21, %rd20, 25;
+    xor.b64         %rd20, %rd20, %rd21;
+    shr.b64         %rd21, %rd20, 27;
+    xor.b64         %rd20, %rd20, %rd21;
+    st.global.u64   [%rd2+16], %rd20;
+    mul.lo.u64      %rd21, %rd20, 0x2545F4914F6CDD1D;
+    shr.b64         %rd21, %rd21, 40;           // top 24 bits
+    cvt.u32.u64     %r28, %rd21;
+    cvt.rn.f32.u32  %f30, %r28;
+    mul.rn.f32      %f30, %f30, 0f33800000;     // u in [0, 1)
+    mul.rn.f32      %f31, %f30, %f28;           // target = u * kept_sum
+    mov.f32         %f32, 0f00000000;
+    mov.u32         %r29, 0;                    // last kept index (CPU: 0 if none)
+    mov.u32         %r37, 0;
+SP_W:
+    setp.ge.u32     %p1, %r37, %r42;
+    @%p1 bra        SP_OUT;
+    mul.wide.u32    %rd35, %r37, 4;
+    add.u64         %rd35, %rd32, %rd35;
+    ld.shared.u32   %r25, [%rd35];
+    mul.lo.u32      %r38, %r37, %r17;
+    mul.wide.u32    %rd36, %r38, 4;
+    add.u64         %rd36, %rd5, %rd36;
+    mov.u32         %r26, 0;
+SP_LP:
+    setp.ge.u32     %p1, %r26, %r25;
+    @%p1 bra        SP_WN;
+    mul.wide.u32    %rd18, %r26, 4;
+    add.u64         %rd18, %rd36, %rd18;
+    ld.global.u32   %r29, [%rd18];
+    mul.wide.u32    %rd19, %r29, 4;
+    add.u64         %rd19, %rd4, %rd19;
+    ld.global.f32   %f29, [%rd19];
+    mul.rn.f32      %f29, %f29, %f25;
+    add.rn.f32      %f32, %f32, %f29;
+    setp.ge.f32     %p1, %f32, %f31;
+    @%p1 bra        SP_OUT;
+    add.u32         %r26, %r26, 1;
+    bra             SP_LP;
+SP_WN:
+    add.u32         %r37, %r37, 1;
+    bra             SP_W;
+SP_OUT:
+    st.global.u32   [%rd3], %r29;
+    ret;
+}

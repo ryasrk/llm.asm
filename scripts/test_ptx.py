@@ -246,6 +246,109 @@ def main():
         print(f"  {'PASS' if good else 'FAIL'} argmax{n} got={got} want={int(np.argmax(v))}")
         ok &= good
 
+    # sample_tp: GPU temperature + top-p sampling == the CPU sample_top_p (shared/math.asm), token
+    # and RNG state, over random distributions (NumPy model of the exact f32 op sequence)
+    def f32(x):
+        return np.float32(x)
+
+    def fma32(a, b, c):   # a*b is exact in f64; the f64 add + f32 round double-rounds only in rare ties
+        return (a.astype(np.float64) * b.astype(np.float64) + c.astype(np.float64)).astype(np.float32)
+
+    def cpu_exp(y):       # fast_expf_avx2
+        lo, hi = f32(-87.3365447504000), f32(88.3762626647949)
+        mask = y >= lo
+        y1 = np.minimum(np.maximum(y, lo), hi)
+        k = np.rint((y1 * f32(1.4426950408889634)).astype(np.float32)).astype(np.float32)
+        r = fma32(-k, np.full_like(k, f32(0.693359375)), y1)
+        r = fma32(-k, np.full_like(k, f32(-0.000212194440)), r)
+        pc = np.full_like(r, f32(0.0013888889225199819))
+        for c in (0.008333333767950535, 0.0416666679084301, 0.1666666716337204, 0.5, 1.0, 1.0):
+            pc = fma32(pc, r, np.full_like(r, f32(c)))
+        scale = ((k.astype(np.int32) + 127) << 23).astype(np.int32).view(np.float32)
+        return np.where(mask, (pc * scale).astype(np.float32), f32(0))
+
+    def seqsum(v):        # float32, strictly in order
+        return np.cumsum(v.astype(np.float32), dtype=np.float32)[-1] if len(v) else f32(0)
+
+    def cpu_sample(logits, temp, topp, state):
+        n = len(logits)
+        inv_t = f32(1) / f32(temp)
+        x = (logits * inv_t).astype(np.float32)
+        e = cpu_exp((x - x.max()).astype(np.float32))
+        n8 = n // 8
+        s = [seqsum(e[j:8 * n8:8]) for j in range(8)]
+        t = [f32(s[k] + s[k + 4]) for k in range(4)]
+        tot = f32(f32(t[0] + t[1]) + f32(t[2] + t[3]))
+        for v in e[8 * n8:]:
+            tot = f32(tot + v)
+        inv = f32(1) / tot
+        pr = (e * inv).astype(np.float32)
+        thr = f32(pr.max() * (f32(1) - f32(topp)))
+        kept = np.nonzero(pr >= thr)[0]
+        ks = seqsum(pr[kept])
+        M64 = (1 << 64) - 1
+        x64 = state
+        x64 ^= x64 >> 12
+        x64 = (x64 ^ (x64 << 25)) & M64
+        x64 ^= x64 >> 27
+        u = f32(f32(((x64 * 0x2545F4914F6CDD1D) & M64) >> 40) * f32(2.0 ** -24))
+        target = f32(u * ks)
+        cum = np.cumsum(pr[kept], dtype=np.float32)
+        hit = np.nonzero(cum >= target)[0]
+        return int(kept[hit[0]] if len(hit) else kept[-1]), x64
+
+    bad = 0
+    trials = 0
+    for n in (151936, 151669, 1000, 37):
+        dl, dP, dI, dout = g.alloc(4 * n), g.alloc(4 * n), g.alloc(4 * n), g.alloc(4)
+        for trial in range(40 if n > 1000 else 60):
+            kind = trial % 4
+            v = rng.standard_normal(n).astype(np.float32) * f32([3.0, 8.0, 0.3, 15.0][kind])
+            if kind == 3:
+                v[rng.integers(0, n, 3)] = v.max()          # ties at the top
+            temp = float(f32([0.7, 1.0, 0.3, 1.3][trial % 4]))
+            topp = float(f32([0.8, 0.95, 0.5, 0.9, 0.999][trial % 5]))
+            state = int(rng.integers(1, 2 ** 63))
+            cfg = np.zeros(4, np.float32)
+            cfg[0], cfg[1] = f32(1) / f32(temp), f32(1) - f32(topp)
+            raw = bytearray(cfg.tobytes()) + bytearray(8)
+            raw[8:12] = (1).to_bytes(4, "little")
+            raw[16:24] = state.to_bytes(8, "little")
+            dcfg = g.up(np.frombuffer(bytes(raw), np.uint8))
+            chk(cu.cuMemcpyHtoD_v2(C.c_uint64(dl), v.ctypes.data_as(C.c_void_p), C.c_size_t(4 * n)), "HtoD")
+            g.launch("sample_tp", 1, 1024, P(dl), n, P(dcfg), P(dout), P(dP), P(dI))
+            got = int(g.down(dout, 1, np.uint32)[0])
+            gstate = int(g.down(dcfg, 3, np.uint64)[2])
+            want, wstate = cpu_sample(v, temp, topp, state)
+            trials += 1
+            if got != want or gstate != wstate:
+                bad += 1
+                if bad <= 5:
+                    print(f"  FAIL sample_tp n={n} trial={trial} got {got} want {want} state ok={gstate == wstate}")
+    print(f"  {'PASS' if not bad else 'FAIL'} sample_tp == CPU sample_top_p (token + RNG): {trials - bad}/{trials}")
+    ok &= bad == 0
+    # disabled: argmax result untouched
+    dcfg0 = g.up(np.zeros(8, np.uint32))
+    dvv = g.up(np.arange(1000, dtype=np.float32))
+    dres = g.up(np.array([123456], np.uint32))
+    g.launch("sample_tp", 1, 1024, P(dvv), 1000, P(dcfg0), P(dres), P(g.alloc(4000)), P(g.alloc(4000)))
+    keep = int(g.down(dres, 1, np.uint32)[0]) == 123456
+    print(f"  {'PASS' if keep else 'FAIL'} sample_tp disabled leaves the argmax token")
+    ok &= keep
+    if os.environ.get("SAMPLE_BENCH"):
+        import time
+        n = 151936
+        dl, dP, dI, dout = g.up(rng.standard_normal(n).astype(np.float32) * 3), g.alloc(4 * n), g.alloc(4 * n), g.alloc(4)
+        raw = bytearray(np.array([1 / 0.7, 0.2], np.float32).tobytes()) + bytearray(16)
+        raw[8:12] = (1).to_bytes(4, "little"); raw[16:24] = (42).to_bytes(8, "little")
+        dcfg = g.up(np.frombuffer(bytes(raw), np.uint8))
+        for _ in range(5):
+            g.launch("sample_tp", 1, 1024, P(dl), n, P(dcfg), P(dout), P(dP), P(dI))
+        t0 = time.perf_counter()
+        for _ in range(100):
+            g.launch("sample_tp", 1, 1024, P(dl), n, P(dcfg), P(dout), P(dP), P(dI))
+        print(f"  sample_tp: {(time.perf_counter() - t0) * 1e4:.1f} us per call incl. launch+sync (n={n})")
+
     # ---------------- int8 activation path ----------------
     def cpu_quant(v):
         """CPU FAST_Q8 quantization (f32 semantics), returns (q int8 linear, scales)."""
