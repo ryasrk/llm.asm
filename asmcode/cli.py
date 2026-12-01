@@ -430,6 +430,9 @@ class Code:
         self.tools.add(TASK_TOOL, self.subagent, label=lambda a: a.get("description") or short(a.get("prompt"), 80))
         self.tools.add(codemode.TOOL, self.run_code, label=lambda a: short(a.get("code", ""), 100))
         self.mcp = None
+        for name in (getattr(a, "disable_tools", None) or "").split(","):
+            if name.strip():
+                self.tools.remove(name.strip())        # e.g. --disable-tools web_fetch,web_search (benchmarks)
         self.messages = self._load("messages.json", [])
         self.cli_sid = meta.get("cli_sid")
         self.cost = float(meta.get("cost", 0.0))
@@ -1408,6 +1411,7 @@ def main(argv=None):
     ap.add_argument("--memory", help="memory model spec (turns memory on)")
     ap.add_argument("--no-memory", action="store_true")
     ap.add_argument("--no-sandbox", action="store_true", help="run commands without the OS sandbox")
+    ap.add_argument("--disable-tools", metavar="A,B", help="tools the agent does not get (e.g. web_fetch,web_search)")
     ap.add_argument("-C", "--cd", default=".", help="project root (default: the current directory)")
     a = ap.parse_args(argv)
     root = Path(a.cd).resolve()
