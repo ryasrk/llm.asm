@@ -194,7 +194,7 @@ class LocalServer:
                 return False
 
     @classmethod
-    def ensure(cls, logdir):
+    def ensure(cls, logdir, need_mb=None):
         if cls.proc and cls.proc.poll() is None:
             ids = cls.up(cls.url)
             if ids:
@@ -204,6 +204,8 @@ class LocalServer:
         for p in range(8080, 8100):
             url = f"http://127.0.0.1:{p}/v1"
             h = cls.health(url)
+            if h is not None and "server_version" not in h:
+                continue                       # another program's server (e.g. llama.cpp on 8090)
             if h is not None:
                 if mine and h.get("server_version") == mine:
                     ids = cls.up(url)
@@ -219,6 +221,11 @@ class LocalServer:
                 break
         if port is None:
             print(f"{RED}no free port in 8080-8099 for the local server{RST}")
+            return None
+        free = gpu_free_mb()
+        if need_mb and free is not None and free < need_mb:
+            print(f"{RED}not enough GPU memory for the llm.asm server: ~{need_mb} MiB needed, {free} MiB free "
+                  f"(another model holds the GPU){RST}")
             return None
         # int8 KV cache: the 16K context (the agent brief alone is ~9K tokens) fits in ~1 GB of VRAM
         gpu_bin = next((b for d in (config.ROOT, config.HOME / "LLM/llm.asm") for b in
@@ -244,8 +251,8 @@ class LocalServer:
         return None
 
     @classmethod
-    def spec(cls, logdir):
-        mid = cls.ensure(logdir)
+    def spec(cls, logdir, need_mb=None):
+        mid = cls.ensure(logdir, need_mb)
         return f"local:{mid}@{cls.url}" if mid else None
 
     @classmethod
@@ -259,9 +266,132 @@ class LocalServer:
         cls.proc = None
 
 
+# ---------------------------------------------------------------- local models (catalog)
+
+# Local models asmcode / Temper can start on the GPU. "launcher": a script serving an OpenAI API at
+# "url" (started on demand, stopped on exit if we started it); None = the llm.asm server (LocalServer).
+LOCAL_MODELS = [
+    {"id": "bonsai-2.5-27b", "title": "Ternary Bonsai 2.5 27B", "engine": "llama.cpp (PrismML)",
+     "url": "http://127.0.0.1:8090/v1", "launcher": config.ROOT / "asmcode/local/serve-bonsai-27b.sh",
+     "weights": config.HOME / "LLM/models-gguf/bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+     "vram_mb": 7600, "note": "best local model; one server serves main model and memory together"},
+    {"id": "tb17", "title": "Ternary Bonsai 1.7B", "engine": "llm.asm", "url": None, "launcher": None,
+     "weights": config.MODEL, "vram_mb": 1200, "note": "small and fast; often writes ungrounded memory drafts"},
+]
+_STARTED = {}   # url -> Popen of the servers we started
+
+
+def gpu_free_mb():
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10).stdout
+        return int(out.split()[0])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def base_url(spec):
+    try:
+        return (providers.parse(spec).base_url or "").rstrip("/") or None
+    except (ValueError, AttributeError):
+        return None
+
+
+def local_entry(spec):
+    """The catalog entry whose server a spec points at (any provider, matched by URL), or None."""
+    url = base_url(spec)
+    return next((m for m in LOCAL_MODELS if m["url"] and m["url"] == url), None)
+
+
+def ensure_model(m, logdir):
+    """local:<id>@<url> spec of a running server for catalog entry m (started if needed), else None."""
+    if m["launcher"] is None:
+        return LocalServer.spec(logdir, need_mb=m["vram_mb"])
+    ids = LocalServer.up(m["url"])
+    if ids:
+        return f"local:{ids[0]}@{m['url']}"
+    if not m["weights"].exists() or not m["launcher"].exists():
+        print(f"{RED}{m['title']}: weights or launcher missing ({m['weights'].name}){RST}")
+        return None
+    port = int(m["url"].split(":")[2].split("/")[0])
+    if not LocalServer.port_free(port):
+        print(f"{RED}port {port} is taken by another program; {m['title']} cannot start{RST}")
+        return None
+    free = gpu_free_mb()
+    if free is not None and free < m["vram_mb"]:
+        print(f"{RED}{m['title']} needs ~{m['vram_mb']} MiB of GPU memory, {free} MiB free "
+              f"(stop the other local model first){RST}")
+        return None
+    print(f"{DIM}starting {m['title']} ({m['engine']}) on {m['url']}…{RST}", flush=True)
+    log = open(Path(logdir) / f"{m['id']}-server.log", "w")
+    p = subprocess.Popen([str(m["launcher"])], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+    _STARTED[m["url"]] = p
+    t0 = time.time()
+    while time.time() - t0 < 180:
+        time.sleep(1)
+        ids = LocalServer.up(m["url"])
+        if ids:
+            print(f"{DIM}{m['title']} ready in {time.time() - t0:.0f} s{RST}")
+            return f"local:{ids[0]}@{m['url']}"
+        if p.poll() is not None:
+            break
+    print(f"{RED}{m['title']} did not start; see {log.name}{RST}")
+    _stop(p)
+    _STARTED.pop(m["url"], None)
+    return None
+
+
+def _stop(p):
+    if p and p.poll() is None:
+        os.killpg(p.pid, signal.SIGTERM)
+        try:
+            p.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+
+
+def stop_local():
+    """Stop every local server this process started (servers that were already running stay)."""
+    LocalServer.stop()
+    for url in list(_STARTED):
+        _stop(_STARTED.pop(url))
+
+
+def pick_local(logdir, purpose="main", main_spec=None):
+    """Choose a local model from the catalog -> spec (its server started if needed) or None."""
+    shared = base_url(main_spec) if main_spec and purpose != "main" else None
+    opts = []
+    for m in LOCAL_MODELS:
+        gb = f"~{m['vram_mb'] / 1024:.1f} GB GPU"
+        if not m["weights"].exists():
+            st = "not downloaded"
+        elif m["url"] and m["url"] == shared:
+            st = "same server as the main model: no extra GPU memory"
+        elif m["url"] and LocalServer.up(m["url"]):
+            st = "running"
+        else:
+            st = f"starts on demand, {gb}"
+        opts.append(f"{m['title']} · {m['engine']} · {st}  ({m['note']})")
+    c = choose(f"{purpose} model: local", opts)
+    if c is None:
+        return None
+    m = LOCAL_MODELS[opts.index(c)]
+    if not m["weights"].exists():
+        print(f"  {RED}{m['title']} is not downloaded ({m['weights']}){RST}")
+        return None
+    return ensure_model(m, logdir)
+
+
 def refresh_local(spec, logdir):
-    """A saved local:<model>@<url> spec points at a verified server (started if needed)."""
-    if not spec or not is_local(spec):
+    """A saved spec for a local model points at a running, verified server (started if needed)."""
+    if not spec:
+        return spec
+    m = local_entry(spec)
+    if m:                                   # e.g. local:bonsai-2.5-27b@... or a custom provider on its URL
+        got = ensure_model(m, logdir)
+        return spec if (got and not is_local(spec)) else (got or spec)
+    if not is_local(spec):
         return spec
     return LocalServer.spec(logdir) or spec
 
@@ -290,11 +420,11 @@ def synced_clis(clis=("claude-code", "codex")):
     return out
 
 
-def pick_model(logdir=None, purpose="main", allow_cli=True, clis=("claude-code",)):
+def pick_model(logdir=None, purpose="main", allow_cli=True, clis=("claude-code",), main_spec=None):
     """Interactive model choice -> spec string or None."""
     usable = providers.usable_providers()
     opts = [f"{p}  (fetch its model list)" for p in usable]
-    opts.append("local llm.asm model (starts scripts/server.py on the GPU if needed)")
+    opts.append("local model (Bonsai 2.5 27B via llama.cpp, Bonsai 1.7B via llm.asm; started on the GPU if needed)")
     if allow_cli:
         for c in synced_clis(clis):
             opts += [f"{m}  (synced: your {c} login)" for m in CLI_MODELS[c]]
@@ -306,11 +436,11 @@ def pick_model(logdir=None, purpose="main", allow_cli=True, clis=("claude-code",
         return None
     if c.startswith("add a provider"):
         got = provider_menu(clis if allow_cli else ())
-        return got or pick_model(logdir, purpose, allow_cli, clis)
+        return got or pick_model(logdir, purpose, allow_cli, clis, main_spec)
     if c == "type a model spec":
         return ask("spec (e.g. openrouter:qwen/qwen3-coder, mylab:my-model, local:m@http://host:8080/v1)") or None
-    if c.startswith("local llm.asm"):
-        return LocalServer.spec(logdir or config.RUNS)
+    if c.startswith("local model"):
+        return pick_local(logdir or config.RUNS, purpose, main_spec)
     if "(synced:" in c:
         spec = c.split()[0]
         if spec == "codex:<type":
@@ -799,7 +929,7 @@ class Session:
         m = self.memory
         if arg in ("on", "off"):
             if arg == "on" and not m.spec:
-                spec = pick_model(self.run.dir, "memory", allow_cli=False)
+                spec = pick_model(self.run.dir, "memory", allow_cli=False, main_spec=self.main)
                 if not spec:
                     return
                 m.spec = spec
@@ -807,13 +937,13 @@ class Session:
             save_prefs(memory=m.spec, memory_on=m.on)
             print(f"  memory {'on: ' + m.spec if m.on else 'off'}")
         elif arg == "model":
-            spec = pick_model(self.run.dir, "memory", allow_cli=False)
+            spec = pick_model(self.run.dir, "memory", allow_cli=False, main_spec=self.main)
             if spec:
                 m.spec, m.on = spec, True
                 save_prefs(memory=spec, memory_on=True)
                 print(f"  memory on: {spec}")
         elif arg == "local":
-            spec = LocalServer.spec(self.run.dir)
+            spec = pick_local(self.run.dir, "memory", self.main)
             if spec:
                 m.spec, m.on = spec, True
                 save_prefs(memory=m.spec, memory_on=True)
@@ -836,7 +966,7 @@ class Session:
         (self.run.dir / "report.json").write_text(json.dumps(rep, indent=1, default=str))
         tree.remove(self.ws)
         self.run.close()
-        LocalServer.stop()
+        stop_local()
         kept = [r for r in self.run.results if r.get("kept")]
         print(f"session closed: ${self.cost:.2f}, {self.n} judged, {len(kept)} kept"
               + (f" on {self.run.branch}; promote: temper promote {self.run.id}" if kept else ""))

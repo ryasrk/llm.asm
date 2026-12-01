@@ -81,6 +81,18 @@ def main():
     check("... and resumes at a human turn", b.messages[2].get("human") is True)
     check("... keeping the newest turn", b.messages[-1]["content"].startswith("a79"))
 
+    from temper import chat as C
+    big = C.LOCAL_MODELS[0]
+    check("local model: a local spec on the 27B URL finds its entry",
+          C.local_entry("local:bonsai-2.5-27b@http://127.0.0.1:8090/v1") is big)
+    os.environ["TEMPER_OPENAI_BASE_URL"] = "http://127.0.0.1:8090/v1/"
+    check("... and so does another provider pointed at that URL", C.local_entry("openai:bonsai-2.5-27b") is big)
+    del os.environ["TEMPER_OPENAI_BASE_URL"]
+    check("... the llm.asm server has no fixed URL", C.local_entry("local:tb17@http://127.0.0.1:8080/v1") is None)
+    check("... a remote model is not local", C.local_entry("openai:gpt-5") is None)
+    check("... nor a spec that does not parse", C.local_entry("nonsense:x") is None)
+    check("refresh_local leaves remote specs alone", C.refresh_local("openai:gpt-5", tmp) == "openai:gpt-5")
+
     print("TEST_CHAT " + ("PASSED" if not FAILS else f"FAILED: {FAILS}"))
     return 1 if FAILS else 0
 

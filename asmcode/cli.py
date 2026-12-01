@@ -48,7 +48,7 @@ from pathlib import Path
 # Shared with Temper for now: the provider layer (any OpenAI-compatible / Anthropic API, custom
 # endpoints, keys), the sandboxed-tool helpers and the llm.asm local server.
 from temper import agent, providers
-from temper.chat import (B, CYA, DIM, GRN, MAG, RED, RST, YEL, LocalServer, ask, choose, is_local, pick_model,
+from temper.chat import (B, CYA, DIM, GRN, MAG, RED, RST, YEL, ask, choose, is_local, pick_model,
                          provider_menu, short, ungrounded_numbers)
 from temper.util import gpu_lock
 import temper.chat as _tchat
@@ -796,16 +796,16 @@ class Code:
     def memory_cmd(self, arg):
         if arg in ("on", "off"):
             if arg == "on" and not self.mem_spec:
-                self.mem_spec = pick_model(self.dir, "memory", allow_cli=False)
+                self.mem_spec = pick_model(self.dir, "memory", allow_cli=False, main_spec=self.main)
                 if not self.mem_spec:
                     return
             self.mem_on = arg == "on"
         elif arg == "model":
-            spec = pick_model(self.dir, "memory", allow_cli=False)
+            spec = pick_model(self.dir, "memory", allow_cli=False, main_spec=self.main)
             if spec:
                 self.mem_spec, self.mem_on = spec, True
         elif arg == "local":
-            spec = LocalServer.spec(self.dir)
+            spec = _tchat.pick_local(self.dir, "memory", self.main)
             if spec:
                 self.mem_spec, self.mem_on = spec, True
         else:
@@ -949,7 +949,7 @@ def main(argv=None):
     finally:
         s.save()
         s.wait_memory(60)
-        LocalServer.stop()
+        _tchat.stop_local()
         print(f"{DIM}session {s.id} saved; continue with: asmcode -c{RST}")
     return 0
 

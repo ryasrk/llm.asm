@@ -35,7 +35,7 @@ The launcher `~/.local/bin/asmcode` runs `python -m asmcode` from the `harness` 
 | Logged-in agent CLIs (`/provider > sync`) | `claude-code:opus\|sonnet\|haiku`, `codex[:model]` | their own; the conversation is resumed turn to turn |
 | OpenAI-compatible / Anthropic APIs | `openai:…`, `openrouter:vendor/model`, `deepseek:…`, `anthropic:…` | asmcode's tools (below) |
 | Custom endpoint (`/provider > add`: base URL + key, model list fetched) | `<name>:<model>` | asmcode's tools |
-| Local llm.asm (started on the GPU on demand) | `local:tb17@http://127.0.0.1:8080/v1` | asmcode's tools |
+| Local models (`/model` > local model; started on the GPU on demand) | `local:bonsai-2.5-27b@http://127.0.0.1:8090/v1`, `local:tb17@…` | asmcode's tools |
 
 Keys live in `~/.config/temper/providers.json` (mode 0600, shared with Temper), are redacted from
 errors and are never passed to commands the agent runs.
@@ -61,8 +61,24 @@ edits (use `/diff` and git for the CLIs').
 `/memory on|off|model|local|show`: a second model keeps a short session memory (task, decisions,
 done, next) in the background after every turn. A draft containing numbers the session never
 produced is rejected (a plain event log is kept instead). Long API conversations are compacted onto
-the memory, and it carries over when you switch models or continue with `-c`. The local llm.asm
-model can do it; its calls take the GPU lock.
+the memory, and it carries over when you switch models or continue with `-c`.
+
+`/memory local` picks a local model for it (the server is started if needed, stopped on exit if
+asmcode started it; calls take the GPU lock):
+
+| local model | engine | GPU | as memory |
+|---|---|---|---|
+| **Ternary Bonsai 2.5 27B** (recommended) | llama.cpp (PrismML), `:8090` | ~7.6 GB, or **none extra** when it is also the main model | grounded summaries; ~5 s per update |
+| Ternary Bonsai 1.7B | llm.asm | ~1.2 GB | often ungrounded (drafts rejected) |
+
+The 27B as main model and memory runs on **one server**: the memory call does not cost the main
+conversation its cache (llama.cpp keeps the evicted prompt in RAM; measured 2026-12-01, the next main
+turn reused 8,183 cached tokens and took 2 s). A main turn sent while a memory update runs waits for it
+(a few seconds). The two models do not fit on 8 GB together; the chooser says so instead of starting it.
+
+```bash
+asmcode --model bonsai:bonsai-2.5-27b --memory local:bonsai-2.5-27b@http://127.0.0.1:8090/v1
+```
 
 ## Recommended local model: Ternary Bonsai 2.5 27B
 
