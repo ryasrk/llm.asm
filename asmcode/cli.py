@@ -19,7 +19,7 @@ questions. Writes are confined to the project root unless yolo. Claude Code / Co
 their own settings (ask -> their default, which in non-interactive mode refuses tools that need
 approval; auto-edit -> accept edits / workspace-write sandbox; yolo -> bypass).
 
-Memory (/memory on|off|model|local|show): a second model keeps a short session memory in the
+Memory (/memory: a menu; or on|off|show): a second model, a local one by default, keeps a short session memory in the
 background (task, decisions, done, files, next); a draft with numbers the session never produced is
 rejected. Long API conversations are compacted onto it; it carries over across model switches and
 `-c`. Project instructions: AGENTS.md / CLAUDE.md / .asmcode.md in the root are read at start.
@@ -325,7 +325,7 @@ class Code:
         self.memory_text = (self.dir / "memory.md").read_text() if (self.dir / "memory.md").exists() else ""
         self.mem_spec = a.memory or meta.get("memory") or prefs().get("memory")
         self.mem_on = bool(a.memory) or (meta.get("memory_on", prefs().get("memory_on", False)) and not a.no_memory)
-        self.mem_cost, self.mem_err, self.mem_rejected = 0.0, None, 0
+        self.mem_cost, self.mem_err, self.mem_rejected, self.mem_updates = 0.0, None, 0, 0
         self._events, self._mlock, self._mthread = [], threading.Lock(), None
         self.main = a.model or meta.get("main") or prefs().get("main")
 
@@ -438,8 +438,8 @@ class Code:
     def toolbar(self):
         st = getattr(self, "last_speed", None)
         sp = f"{st['tps']:.0f} tok/s" if st and st.get("tps") else "-"
-        mem = "mem on" if self.mem_on else "mem off"
-        return (f" {self.main}  {ui.GREY}│{ui.RST} {self.mode}  {ui.GREY}│{ui.RST} {mem}  {ui.GREY}│{ui.RST} "
+        mem = f"memory: {_tchat.model_label(self.mem_spec, short=True)}" if self.mem_on else "memory off"
+        return (f" {_tchat.model_label(self.main, short=True)}  {ui.GREY}│{ui.RST} {self.mode}  {ui.GREY}│{ui.RST} {mem}  {ui.GREY}│{ui.RST} "
                 f"${self.cost:.2f}  {ui.GREY}│{ui.RST} {ui.YELLOW}⚡{sp}{ui.RST}  {ui.GREY}│ / commands · "
                 f"Esc/Ctrl+C stop · Ctrl+C×2 exit{ui.RST}")
 
@@ -771,6 +771,7 @@ class Code:
                 self.memory_text = txt
                 (self.dir / "memory.md").write_text(txt + "\n")
                 self.mem_cost += r.cost_usd
+                self.mem_updates += 1
                 self.cost += r.cost_usd
             except Exception as e:  # noqa: BLE001
                 self.mem_err = short(providers.redact(e), 200)
@@ -793,29 +794,60 @@ class Code:
         self.main = spec
         save_prefs(main=spec)
 
-    def memory_cmd(self, arg):
-        if arg in ("on", "off"):
-            if arg == "on" and not self.mem_spec:
-                self.mem_spec = pick_model(self.dir, "memory", allow_cli=False, main_spec=self.main)
-                if not self.mem_spec:
-                    return
-            self.mem_on = arg == "on"
-        elif arg == "model":
-            spec = pick_model(self.dir, "memory", allow_cli=False, main_spec=self.main)
-            if spec:
-                self.mem_spec, self.mem_on = spec, True
-        elif arg == "local":
-            spec = _tchat.pick_local(self.dir, "memory", self.main)
-            if spec:
-                self.mem_spec, self.mem_on = spec, True
+    def memory_status(self):
+        if not self.mem_on:
+            return f"{DIM}○ off{RST}"
+        shared = _tchat.base_url(self.mem_spec) and _tchat.base_url(self.mem_spec) == _tchat.base_url(self.main)
+        busy = self._mthread is not None and self._mthread.is_alive()
+        return (f"{GRN}● on{RST} · {B}{_tchat.model_label(self.mem_spec)}{RST}"
+                + (f"{DIM} · same server as the main model{RST}" if shared else "")
+                + f"{DIM} · {self.mem_updates} updates · {self.mem_rejected} rejected"
+                + (" · updating now…" if busy else "") + RST
+                + (f"\n  {RED}{self.mem_err}{RST}" if self.mem_err else ""))
+
+    def memory_menu(self):
+        """/memory without arguments: what memory is, its state, and the actions that make sense now."""
+        print(f"  {B}Memory{RST} {DIM}· a second model keeps a short summary of this session in the background\n"
+              f"  (task, decisions, done, next); used when the chat gets long, on /model switches and with -c.{RST}")
+        print(f"  {self.memory_status()}")
+        if self.mem_on:
+            items = {"Change the memory model…": "change", "Turn memory off": "off", "Show the memory": "show"}
         else:
-            print(f"  memory {'on: ' + str(self.mem_spec) if self.mem_on else 'off'}  ${self.mem_cost:.3f}  "
-                  f"{self.mem_rejected} drafts rejected as ungrounded" + (f"  {RED}{self.mem_err}{RST}" if self.mem_err else "")
-                  + "\n  /memory on|off|model|local\n")
-            print(self.wait_memory(5) or "  (empty)")
+            items = {"Turn memory on: choose a local model…": "on", "Show the last saved memory": "show"}
+        c = ui.choose("Memory", list(items))
+        return items.get(c) if c else None
+
+    def memory_cmd(self, arg):
+        arg = (arg or "").strip().lower()
+        if not arg:
+            arg = self.memory_menu()
+            if not arg:
+                return
+        if arg == "off":
+            self.mem_on = False
+        elif arg in ("on", "change", "local", "model"):
+            # memory runs on a local model; "/memory model" still allows an API model
+            spec = (pick_model(self.dir, "memory", allow_cli=False, main_spec=self.main) if arg == "model"
+                    else _tchat.pick_local(self.dir, "memory", self.main))
+            if not spec:
+                print(f"  {DIM}memory unchanged{RST}")
+                return
+            self.mem_spec, self.mem_on = spec, True
+        elif arg == "show":
+            print(f"  {self.memory_status()}")
+            text = self.wait_memory(5)
+            if text:
+                md = ui.Markdown()
+                md.feed(text + "\n")
+                md.finish()
+            else:
+                print(f"  {DIM}(empty: nothing remembered yet){RST}")
+            return
+        else:
+            print(f"  {RED}unknown: /memory {arg}{RST}  {DIM}use /memory (menu), on, off or show{RST}")
             return
         save_prefs(memory=self.mem_spec, memory_on=self.mem_on)
-        print(f"  memory {'on: ' + self.mem_spec if self.mem_on else 'off'}")
+        print(f"  memory {self.memory_status()}")
 
     def undo(self):
         if not self.tools.undo:
@@ -836,7 +868,7 @@ class Code:
             self.messages.append({"role": "assistant", "content": "Noted."})
 
 
-HELP = f"""{B}commands{RST}  /model [SPEC]  /provider  /mode [ask|auto-edit|yolo]  /memory [on|off|model|local]
+HELP = f"""{B}commands{RST}  /model [SPEC]  /provider  /mode [ask|auto-edit|yolo]  /memory [on|off|show]
           /undo  /diff  /compact  /clear  /cost  /status  /help  /quit     Ctrl-C stops the agent's turn"""
 
 
@@ -875,7 +907,8 @@ def main(argv=None):
         s.turn(a.print)
         s.wait_memory(60)
         return 0
-    print(f"{B}asmcode{RST} · {root} · {s.main} · mode {s.mode} · memory {s.mem_spec if s.mem_on else 'off'}"
+    print(f"{B}asmcode{RST} · {root} · {_tchat.model_label(s.main)} · mode {s.mode} · memory "
+          f"{_tchat.model_label(s.mem_spec) if s.mem_on else 'off'}"
           + (f" · resumed {s.id}" if sid else "")
           + f"\n{DIM}type / for commands · Esc or Ctrl+C stops the agent · Ctrl+C twice exits{RST}\n")
     prompt = ui.Prompt(SESSIONS.parent / "history", s.toolbar,
@@ -940,7 +973,7 @@ def main(argv=None):
                 print(f"  ${s.cost:.3f} this session" + (f" (memory ${s.mem_cost:.3f})" if s.mem_on else ""))
             elif cmd == "/status":
                 print(f"  session {s.id}\n  root {root}\n  main {s.main}  mode {s.mode}  memory "
-                      f"{s.mem_spec if s.mem_on else 'off'}\n  messages {len(s.messages)}  "
+                      f"{_tchat.model_label(s.mem_spec) if s.mem_on else 'off'}\n  messages {len(s.messages)}  "
                       f"context {len(json.dumps(s.messages, default=str)) // 1000}k chars  ${s.cost:.3f}")
             elif cmd.startswith("/"):
                 print(f"  unknown command {cmd}; /help")

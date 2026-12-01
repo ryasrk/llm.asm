@@ -286,7 +286,7 @@ COMMANDS = {
     "/model": ("pick the main model", None),
     "/provider": ("sync Claude Code / Codex, add a custom endpoint, set keys", None),
     "/mode": ("permissions: ask | auto-edit | yolo", ["ask", "auto-edit", "yolo"]),
-    "/memory": ("memory model: on | off | model | local | show", ["on", "off", "model", "local", "show"]),
+    "/memory": ("second brain: turn on (pick a local model) / off, show it", ["on", "off", "show"]),
     "/undo": ("revert the last edit made by asmcode's tools", None),
     "/diff": ("git diff --stat of the project", None),
     "/compact": ("compact the conversation onto the session memory", None),

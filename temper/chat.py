@@ -358,29 +358,59 @@ def stop_local():
         _stop(_STARTED.pop(url))
 
 
-def pick_local(logdir, purpose="main", main_spec=None):
-    """Choose a local model from the catalog -> spec (its server started if needed) or None."""
+def local_choices(purpose="main", main_spec=None):
+    """[(entry, usable, label)] for the local-model picker, best first, with a plain-language status."""
     shared = base_url(main_spec) if main_spec and purpose != "main" else None
-    opts = []
-    for m in LOCAL_MODELS:
-        gb = f"~{m['vram_mb'] / 1024:.1f} GB GPU"
+    free = gpu_free_mb()
+    out = []
+    for i, m in enumerate(LOCAL_MODELS):
+        need = m["vram_mb"]
         if not m["weights"].exists():
-            st = "not downloaded"
+            ok, st = False, f"{RED}not downloaded{RST}"
         elif m["url"] and m["url"] == shared:
-            st = "same server as the main model: no extra GPU memory"
-        elif m["url"] and LocalServer.up(m["url"]):
-            st = "running"
+            ok, st = True, f"{GRN}shares the main model's server · no extra GPU memory{RST}"
+        elif (m["url"] and LocalServer.up(m["url"])) or (m["launcher"] is None and LocalServer.proc
+                                                         and LocalServer.proc.poll() is None):
+            ok, st = True, f"{GRN}already running{RST}"
+        elif free is not None and free < need:
+            ok, st = False, f"{RED}won't fit: needs {need / 1024:.1f} GB of GPU memory, {free / 1024:.1f} GB free{RST}"
         else:
-            st = f"starts on demand, {gb}"
-        opts.append(f"{m['title']} · {m['engine']} · {st}  ({m['note']})")
-    c = choose(f"{purpose} model: local", opts)
+            ok, st = True, f"starts when chosen · uses {need / 1024:.1f} GB of GPU memory"
+        tag = f"{GRN}★ recommended{RST}  " if i == 0 else ""
+        name = f"{B}{m['title']}{RST}" if ok else f"{DIM}{m['title']}{RST}"
+        out.append((m, ok, f"{name}  {tag}{st}\n      {DIM}{m['engine']} · {m['note']}{RST}"))
+    return out
+
+
+def pick_local(logdir, purpose="main", main_spec=None):
+    """Choose a local model -> spec (its server started if needed) or None."""
+    rows = local_choices(purpose, main_spec)
+    labels = [r[2] for r in rows]
+    c = choose(f"{purpose.capitalize()} model: choose a local model (runs on your GPU)", labels)
     if c is None:
         return None
-    m = LOCAL_MODELS[opts.index(c)]
-    if not m["weights"].exists():
-        print(f"  {RED}{m['title']} is not downloaded ({m['weights']}){RST}")
+    m, ok, label = rows[labels.index(c)]
+    if not ok:
+        print(f"  {RED}{m['title']} can't be used now:{RST} {label.split(chr(10))[0].split('  ', 1)[-1]}")
         return None
     return ensure_model(m, logdir)
+
+
+def model_label(spec, short=False):
+    """'Ternary Bonsai 2.5 27B (local)' for a local catalog model, else the spec itself."""
+    if not spec:
+        return "none"
+    m = local_entry(spec)
+    if m is None and is_local(spec):
+        try:
+            mid = providers.parse(spec).model
+        except ValueError:
+            mid = None
+        m = next((e for e in LOCAL_MODELS if e["id"] == mid), None)
+    if m is None:
+        return spec
+    t = m["title"].replace("Ternary ", "") if short else m["title"]
+    return f"{t} (local)"
 
 
 def refresh_local(spec, logdir):

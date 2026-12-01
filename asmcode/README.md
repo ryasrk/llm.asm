@@ -58,13 +58,26 @@ edits (use `/diff` and git for the CLIs').
 
 ## Memory
 
-`/memory on|off|model|local|show`: a second model keeps a short session memory (task, decisions,
+`/memory` opens a menu (also `/memory on|off|show`): a second model keeps a short session memory (task, decisions,
 done, next) in the background after every turn. A draft containing numbers the session never
 produced is rejected (a plain event log is kept instead). Long API conversations are compacted onto
 the memory, and it carries over when you switch models or continue with `-c`.
 
-`/memory local` picks a local model for it (the server is started if needed, stopped on exit if
-asmcode started it; calls take the GPU lock):
+```
+Memory · a second model keeps a short summary of this session in the background …
+  ○ off
+ Memory  ↑/↓ Enter · Ctrl+C cancels
+   >  1. Turn memory on: choose a local model…
+      2. Show the last saved memory
+ Memory model: choose a local model (runs on your GPU)
+   >  1. Ternary Bonsai 2.5 27B  ★ recommended  shares the main model's server · no extra GPU memory
+      2. Ternary Bonsai 1.7B  won't fit: needs 1.2 GB of GPU memory, 0.1 GB free
+```
+
+Turning memory on means choosing a local model; the picker says which ones can run now (server
+started if needed, stopped on exit if asmcode started it; calls take the GPU lock). When it is on,
+the menu offers *change model*, *turn off* and *show*. The status bar shows `memory: Bonsai 2.5 27B
+(local)` or `memory off`. An API model can still be set with `/memory model`.
 
 | local model | engine | GPU | as memory |
 |---|---|---|---|
