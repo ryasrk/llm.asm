@@ -42,19 +42,54 @@ errors and are never passed to commands the agent runs.
 
 ## Tools and permissions
 
-asmcode's own tools: `read_file`, `list_files`, `grep`, `edit_file`, `write_file`, `run_shell`.
-Writes stay inside the project root unless the mode is `yolo`.
+asmcode's own tools (used by API and local models; Claude Code / Codex bring their own):
 
-| `/mode` | edits | shell |
+| tool | what |
+|---|---|
+| `read_file` `list_files` `grep` | read the project (never asked) |
+| `edit_file` `write_file` | change files (diff shown; writes stay in the project root unless `yolo`) |
+| `run_shell` | run a command (API keys are removed from its environment) |
+| `todo_write` | the agent's task list for multi-step work, shown as a checklist (`/todo`) |
+| `task` | a **subagent**: a fresh context for a self-contained job; only its report comes back. `explore` = read-only, `general` = may edit and run (same permissions) |
+| `run_code` | **code mode**: one Python program in which every tool is a function (`asm.read_file(...)`, `asm.mcp__srv__tool(...)`) and `asm.llm(question, text)` asks the helper model about a piece of text; only what it prints comes back. Also the route for **long documents** (Recursive Language Model pattern): the file stays in a Python variable, the program slices it |
+| `web_fetch` | a page as readable text; with `question`, a separate model reads the page and only the answer enters the context |
+| `web_search` | needs a search API: `BRAVE_API_KEY`, `TAVILY_API_KEY` or `ASMCODE_SEARXNG=<url>` (DuckDuckGo is tried without one) |
+| `load_skill` | a skill's instructions (below) |
+| `mcp__<server>__<tool>` | tools of the configured MCP servers (below) |
+
+| `/mode` | edits | shell, MCP, run_code, web |
 |---|---|---|
 | `ask` (default) | shows the diff, asks y / n / a(lways) | asks |
 | `auto-edit` | applied | asks |
 | `yolo` | applied | runs |
 
+**Untrusted content gate** (after CaMeL, DeepMind 2025): web pages and MCP results may carry
+injected instructions. While such content is in the conversation, every side effect (edit, shell,
+MCP call, run_code, another fetch) needs your explicit yes **in every mode, yolo included**, the
+prompt says which content triggered it, and "always" is not remembered. Non-interactive runs (`-p`)
+refuse those side effects. `/trust` lifts it once you have checked the content; `/clear` drops it.
+
 Claude Code and Codex get the matching setting of their own. When Claude Code is refused a tool in
 `ask` / `auto-edit`, asmcode asks you and, on yes, **runs exactly that call itself** and hands the
 output back, so nothing broader than what you saw is ever allowed. `/undo` reverts asmcode's own
 edits (use `/diff` and git for the CLIs').
+
+**Skills**: folders with a `SKILL.md` (frontmatter `name`, `description`; the Claude Code / Agent
+Skills format) in `.asmcode/skills/`, `.claude/skills/` (project) or `~/.config/asmcode/skills/`,
+`~/.claude/skills/` (yours). Their names and descriptions are in the system prompt; the agent loads
+one with `load_skill` when a task matches. `/skills` lists them.
+
+**MCP** (stdio servers): `~/.config/asmcode/mcp.json` (yours) and the project's `.mcp.json` /
+`.asmcode/mcp.json`, in Claude Code's format `{"mcpServers": {"name": {"command": "...", "args":
+[...], "env": {...}}}}`. A project's server starts only after you approve its exact command once
+(remembered). Tools marked read-only are not asked; the others are asked like shell commands.
+Remote (http) servers are not supported yet. `/mcp` shows servers and tools.
+
+**Context window**: for local models asmcode reads the window from the server (llama.cpp
+`n_ctx`, llm.asm `max_model_len`; override `ASMCODE_CONTEXT_TOKENS`) and calibrates characters
+per token from each reply. Large tool outputs are cut to what still fits; old tool outputs are
+cleared first, then earlier turns are replaced by the session memory; a "context exceeded" error
+compacts and retries once.
 
 ## Memory
 
@@ -93,6 +128,23 @@ turn reused 8,183 cached tokens and took 2 s). A main turn sent while a memory u
 asmcode --model bonsai:bonsai-2.5-27b --memory local:bonsai-2.5-27b@http://127.0.0.1:8090/v1
 ```
 
+### Project memory and lessons (across sessions)
+
+With memory on, what a session did is folded into a **per-project memory** (project, how to build /
+test / run, conventions and preferences, work in progress) and **lessons**, by the memory model:
+while you are idle at the prompt for 90 s (sleep-time compute; `ASMCODE_IDLE_S`) and at exit.
+The next session in the same directory starts with both in its system prompt. Gates, so a bad
+consolidation cannot spread: a memory with numbers found nowhere in the sessions is rejected (the
+old one stays); a lesson must quote its evidence verbatim from the session's event log; a repeated
+lesson confirms the existing one (`seen` count) instead of duplicating; at most 40 are kept.
+`/memory` > project memory / learn now / forget, `/lessons` (`/lessons rm N`). Stored in
+`~/.local/share/asmcode/projects/`.
+
+Measured with Bonsai 2.5 27B (2026-12-01): session 1 added a function and ran the tests; the exit
+consolidation (9 s) wrote an accurate project memory and one lesson ("run tests with
+`.venv/bin/python -m pytest -q`", evidence quoted). A new session, asked without tools how to run
+the tests and what the tax rate is, answered both from the project memory.
+
 ## Recommended local model: Ternary Bonsai 2.5 27B
 
 PrismML's ternary build of Qwen3.8-27B (1.76 bits per weight, 6.2 GB) runs entirely on the 8 GB
@@ -129,8 +181,8 @@ reliably. Use a stronger model for both until a better local model runs on llm.a
 
 ## Other commands
 
-`/compact` `/clear` `/cost` `/status` `/help` `/quit`; Ctrl-C stops the agent's turn. Project
+`/todo` `/skills` `/mcp` `/lessons` `/trust` `/compact` `/clear` `/cost` `/status` `/help` `/quit`; Ctrl-C stops the agent's turn. Project
 instructions are read from `AGENTS.md`, `CLAUDE.md` or `.asmcode.md` in the root.
 Sessions: `~/.local/share/asmcode/sessions/`; settings: `~/.config/asmcode/settings.json`.
 
-Tests (no model, no network): `python -m asmcode.test_cli`.
+Tests (no model, no network): `python -m asmcode.test_cli` and `python -m asmcode.test_ext`.

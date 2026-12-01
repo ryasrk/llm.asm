@@ -97,7 +97,8 @@ NUM = re.compile(r"(?<![\w.])\d+(?:\.\d+)?")
 
 def ungrounded_numbers(text, sources):
     """Numbers in `text` that occur in none of `sources` (section counters and list markers aside)."""
-    src = " ".join(sources)
+    src = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", " ".join(sources))     # 96,974 -> 96974
+    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
     have = set(NUM.findall(src))
     bad = []
     for ln in text.splitlines():
