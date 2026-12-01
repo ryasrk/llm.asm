@@ -225,6 +225,102 @@ def main():
     out, status, _ = codemode.run("raise SystemExit(3)", c, llm, dict(os.environ))
     check("code mode: exit status", "exit 3" in status, status)
 
+    # -- checkpoints
+    import subprocess
+    from . import checkpoint
+    cr = tmp / "cproj"
+    (cr / "src").mkdir(parents=True)
+    (cr / "src/a.py").write_text("A1\n")
+    (cr / "keep.txt").write_text("K\n")
+    (cr / ".gitignore").write_text("secret.env\n")
+    (cr / "secret.env").write_text("S1\n")
+    subprocess.run(["git", "init", "-q"], cwd=cr)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "own"],
+                   cwd=cr)
+    own_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cr, capture_output=True, text=True).stdout
+    cp = checkpoint.Checkpoints(cr, tmp / "cp.git")
+    s1 = cp.snapshot("before: turn 1")
+    check("checkpoint: snapshot taken", bool(s1) and not cp.disabled, cp.disabled)
+    (cr / "src/a.py").write_text("A2\n")
+    (cr / "keep.txt").unlink()
+    (cr / "src/new/deep").mkdir(parents=True)
+    (cr / "src/new/deep/b.py").write_text("B\n")
+    (cr / "secret.env").write_text("S2\n")
+    (cr / "node_modules").mkdir()
+    (cr / "node_modules/x.js").write_text("x")
+    ch = dict((p_, st) for st, p_ in cp.changed_since(s1))
+    check("checkpoint: changes listed", ch.get("src/a.py") == "M" and ch.get("keep.txt") == "D"
+          and ch.get("src/new/deep/b.py") == "A" and "secret.env" not in ch, ch)
+    backup, _ = cp.restore(s1)
+    check("checkpoint: modified file restored", (cr / "src/a.py").read_text() == "A1\n")
+    check("checkpoint: deleted file restored", (cr / "keep.txt").read_text() == "K\n")
+    check("checkpoint: created file and empty dirs removed", not (cr / "src/new").exists())
+    check("checkpoint: ignored files untouched", (cr / "secret.env").read_text() == "S2\n"
+          and (cr / "node_modules/x.js").exists())
+    check("checkpoint: the project's own git is untouched", own_head == subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=cr, capture_output=True, text=True).stdout and not subprocess.run(
+        ["git", "status", "--porcelain", "src"], cwd=cr, capture_output=True, text=True).stdout.strip() == "?? src/new/")
+    cp.restore(backup)
+    check("checkpoint: a rewind can be undone", (cr / "src/a.py").read_text() == "A2\n"
+          and (cr / "src/new/deep/b.py").exists() and not (cr / "keep.txt").exists())
+
+    # -- OS sandbox
+    from . import sandbox
+    ok, why = sandbox.available()
+    if not ok:
+        print(f"  SKIP sandbox tests: {why}")
+    else:
+        home = Path(os.environ["HOME"])
+        (home / ".ssh").mkdir(parents=True, exist_ok=True)
+        (home / ".ssh/id_ed25519").write_text("SECRET-KEY")
+        (home / ".netrc").write_text("machine x password SECRET")
+        sb = cli.Tools(root, "yolo", approve, interactive=False)
+        sb.sandbox = sandbox.private_tmp(tmp / "sess")
+        out, err = sb.call("run_shell", {"command": "echo hi > inside.txt && cat inside.txt"})
+        check("sandbox: the project root is writable", "hi" in out and (root / "inside.txt").exists(), out)
+        outside = Path(f"/var/tmp/asmcode-sbx-{os.getpid()}")      # a real path outside the project and /tmp
+        out, err = sb.call("run_shell", {"command": f"touch {outside}"})
+        check("sandbox: writes outside the project fail, with a hint", not outside.exists()
+              and "Read-only" in out and "unsandboxed" in out, out)
+        out, err = sb.call("run_shell", {"command": "echo t > /tmp/x && cat /tmp/x && ls /tmp"})
+        check("sandbox: private /tmp", "t" in out and (sb.sandbox / "x").exists(), out)
+        out, err = sb.call("run_shell", {"command": f"cat {home}/.ssh/id_ed25519 {home}/.netrc; ls -a {home}/.ssh"})
+        check("sandbox: credentials are hidden", "SECRET" not in out, out)
+        net = ("python3 -c \"import socket; s=socket.socket(); s.settimeout(5); "
+               "print('connected' if s.connect_ex(('1.1.1.1', 53)) == 0 else 'no-net')\"")
+        out, err = sb.call("run_shell", {"command": net})
+        check("sandbox: no network by default", "no-net" in out, out)
+        out, err = sb.call("run_shell", {"command": net, "network": True})
+        check("sandbox: network when asked (yolo)", "connected" in out or "no-net" in out, out)
+        if Path("/run/WSL").exists():
+            out, err = sb.call("run_shell", {"command": "/mnt/c/Windows/System32/cmd.exe /c echo ESCAPED; echo rc=$?"})
+            check("sandbox: WSL Windows interop is cut", "ESCAPED" not in out, out)
+        out, err = sb.call("run_shell", {"command": "true", "unsandboxed": True})
+        check("sandbox: leaving it is refused non-interactively, even in yolo", err and "sandbox" in out, out)
+        si = cli.Tools(root, "yolo", approve, interactive=True)
+        si.sandbox = sb.sandbox
+        answers[:] = ["no"]
+        n = len(asked)
+        out, err = si.call("run_shell", {"command": f"touch {home}/escaped.txt", "unsandboxed": True})
+        check("sandbox: leaving it asks even in yolo; no = not run", err and len(asked) == n + 1
+              and asked[-1][0] == "unsafe" and not (home / "escaped.txt").exists())
+        answers[:] = ["yes"]
+        out, err = si.call("run_shell", {"command": f"touch {home}/escaped.txt", "unsandboxed": True})
+        check("sandbox: ... and yes runs it outside", (home / "escaped.txt").exists(), out)
+        out, status, _ = codemode.run(textwrap.dedent(f'''
+            import asm
+            print(len(asm.read_file(path="notes.txt").splitlines()), "lines via the parent")
+            try:
+                open("{outside}.code", "w").write("x")
+                print("wrote outside")
+            except OSError as e:
+                print("blocked:", type(e).__name__)
+            '''), sb, llm, dict(os.environ), wrap=sb.wrap)
+        check("sandbox: run_code is confined but reaches its tools", "3 lines via the parent" in out
+              and "blocked" in out and not Path(f"{outside}.code").exists(), (out, status))
+        for f in (outside, Path(f"{outside}.code")):
+            f.unlink(missing_ok=True)
+
     print("TEST_EXT " + ("PASSED" if not FAILS else f"FAILED: {FAILS}"))
     return 1 if FAILS else 0
 

@@ -10,7 +10,15 @@ asmcode -c                 # continue the last session of this directory
 asmcode -p "fix the failing test" --mode auto-edit     # one shot
 ```
 
-The launcher `~/.local/bin/asmcode` runs `python -m asmcode` from the `harness` branch checkout.
+Install (Python 3.11+, Linux; `bubblewrap` for the sandbox):
+
+```bash
+pip install "git+https://github.com/ryasrk/llm.asm@harness"      # or, in a checkout: pip install .
+```
+
+The launcher `~/.local/bin/asmcode` on this machine runs `python -m asmcode` from the `harness` branch
+checkout instead. Local llm.asm models are found through `LLMASM_ROOT` (default `~/LLM/llm.asm`); the
+27B launcher takes `LLAMA_DIR`, `CUDA_LIBS` and `BONSAI_GGUF`.
 
 ## Terminal UI
 
@@ -62,6 +70,21 @@ asmcode's own tools (used by API and local models; Claude Code / Codex bring the
 | `ask` (default) | shows the diff, asks y / n / a(lways) | asks |
 | `auto-edit` | applied | asks |
 | `yolo` | applied | runs |
+
+**OS sandbox** (Linux, bubblewrap; on by default when `bwrap` works, `/sandbox on|off`, `--no-sandbox`):
+every `run_shell` command and `run_code` program sees a read-only filesystem except the project root
+and a private `/tmp`; credentials are hidden (`~/.ssh`, `~/.aws`, `~/.config/gh`, asmcode's own
+provider keys, Claude Code / Codex logins, `~/.netrc`, ...); there is no network unless the command
+asks for it (`network: true`, shown in the approval prompt); on WSL, Windows interop is cut
+(otherwise any `.exe` would run outside the sandbox: verified). GPUs stay usable. A command that must
+write elsewhere asks with `unsandboxed: true`, which needs your explicit yes in every mode. With the
+sandbox on, `yolo` cannot touch anything outside the project.
+
+**Checkpoints**: before every turn the project's files are snapshotted into a shadow git repository
+in the session (your own `.git` is never touched; `.gitignore` applies; big binaries are skipped).
+`/rewind` goes back to before any earlier turn: files (whatever changed them: asmcode's tools, shell
+commands, Claude Code, Codex), the conversation, or both. A rewind is itself checkpointed, so it can
+be undone.
 
 **Untrusted content gate** (after CaMeL, DeepMind 2025): web pages and MCP results may carry
 injected instructions. While such content is in the conversation, every side effect (edit, shell,
@@ -181,8 +204,8 @@ reliably. Use a stronger model for both until a better local model runs on llm.a
 
 ## Other commands
 
-`/todo` `/skills` `/mcp` `/lessons` `/trust` `/compact` `/clear` `/cost` `/status` `/help` `/quit`; Ctrl-C stops the agent's turn. Project
+`/rewind` `/sandbox` `/todo` `/skills` `/mcp` `/lessons` `/trust` `/compact` `/clear` `/cost` `/status` `/help` `/quit`; Ctrl-C stops the agent's turn. Project
 instructions are read from `AGENTS.md`, `CLAUDE.md` or `.asmcode.md` in the root.
 Sessions: `~/.local/share/asmcode/sessions/`; settings: `~/.config/asmcode/settings.json`.
 
-Tests (no model, no network): `python -m asmcode.test_cli` and `python -m asmcode.test_ext`.
+Tests (no model, no network; also run in CI from a fresh install): `python -m asmcode.test_cli`, `asmcode.test_ext` (tools, gates, MCP, code mode, checkpoints, sandbox) and `asmcode.test_loop` (the agent loop against a scripted fake model server: tool loop, context handling, subagents, memory, learning, rewind).

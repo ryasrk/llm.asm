@@ -48,7 +48,6 @@ from pathlib import Path
 
 from . import agent, config, providers, tree
 from .config import Settings
-from .loop import Run
 from .proposer import ClaudeProposer, render, sandbox
 from .util import gpu_lock, gpu_temp, job_lock, sh
 
@@ -273,8 +272,10 @@ class LocalServer:
 # "url" (started on demand, stopped on exit if we started it); None = the llm.asm server (LocalServer).
 LOCAL_MODELS = [
     {"id": "bonsai-2.5-27b", "title": "Ternary Bonsai 2.5 27B", "engine": "llama.cpp (PrismML)",
-     "url": "http://127.0.0.1:8090/v1", "launcher": config.ROOT / "asmcode/local/serve-bonsai-27b.sh",
-     "weights": config.HOME / "LLM/models-gguf/bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+     "url": "http://127.0.0.1:8090/v1",
+     "launcher": Path(__file__).resolve().parent.parent / "asmcode/local/serve-bonsai-27b.sh",   # checkout or install
+     "weights": Path(os.environ.get("BONSAI_GGUF", config.HOME / "LLM/models-gguf/bonsai-2.5-27b/"
+                                    "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf")),
      "vram_mb": 7600, "note": "best local model; one server serves main model and memory together"},
     {"id": "tb17", "title": "Ternary Bonsai 1.7B", "engine": "llm.asm", "url": None, "launcher": None,
      "weights": config.MODEL, "vram_mb": 1200, "note": "small and fast; often writes ungrounded memory drafts"},
@@ -837,6 +838,7 @@ class Session:
     def __init__(self, a, main_spec, mem_spec, mem_on):
         self.a, self.target = a, a.target
         print(f"{DIM}starting session (FP32 reference build, current timing of {a.target})…{RST}", flush=True)
+        from .loop import Run      # the kernel judge (numpy); asmcode imports this module without it
         self.run = Run(f"chat-{a.target}", Settings(), base_rev=a.base_rev)
         self.ws = tree.add(self.run.dir / "chat-ws", self.run.head())
         self.base_gen = (self.ws / config.GEN).read_text()

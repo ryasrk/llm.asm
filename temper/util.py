@@ -56,6 +56,7 @@ class gpu_lock:
 
     def __enter__(self):
         import fcntl
+        GPU_LOCK.parent.mkdir(parents=True, exist_ok=True)   # e.g. a fresh install without ~/LLM
         self.f = open(GPU_LOCK, "a")
         fcntl.flock(self.f, fcntl.LOCK_SH if self.shared else fcntl.LOCK_EX)
         if not self.shared:

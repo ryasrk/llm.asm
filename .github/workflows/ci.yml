@@ -19,6 +19,35 @@ permissions:
   contents: read
 
 jobs:
+  # The agent harness (asmcode + the shared temper modules): installed into a fresh venv and tested from
+  # outside the checkout. No model, no GPU, no network needed; bubblewrap for the sandbox tests.
+  asmcode:
+    name: asmcode (agent harness tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Sandbox prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor by default; bwrap needs them
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Install into a fresh venv
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet .
+          "$RUNNER_TEMP/venv/bin/asmcode" --help > /dev/null
+      - name: Tests (from the installed package)
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -e
+          for t in asmcode.test_cli asmcode.test_ext asmcode.test_loop temper.test_chat; do
+            echo "::group::$t"
+            "$RUNNER_TEMP/venv/bin/python" -m "$t"
+            echo "::endgroup::"
+          done
+
   # Pure toolchain check: every phase assembles and links. No model needed.
   build:
     name: build (all phases)

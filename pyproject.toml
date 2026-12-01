@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "asmcode"
+version = "0.2.0"
+description = "A terminal coding-agent harness for any model (OpenAI-compatible, Anthropic, Claude Code / Codex logins, local llm.asm and llama.cpp servers)"
+readme = "asmcode/README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = ["prompt_toolkit>=3.0.43"]
+
+[project.scripts]
+asmcode = "asmcode.cli:main"
+temper = "temper.cli:main"
+
+[tool.setuptools]
+packages = ["asmcode", "temper"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+asmcode = ["README.md", "local/*.sh"]
+temper = ["pricing.json", "lessons/**/*", "knowledge/**/*", "playbooks/**/*", "replay_patches/**/*"]

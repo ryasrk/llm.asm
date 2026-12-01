@@ -4,7 +4,11 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent          # the trusted repo Temper runs from
+_PKG_PARENT = Path(__file__).resolve().parent.parent
+# the llm.asm checkout (server, models, generator): this repo when run from a checkout; for an installed
+# package (pip install), LLMASM_ROOT or ~/LLM/llm.asm
+ROOT = (Path(os.environ["LLMASM_ROOT"]) if os.environ.get("LLMASM_ROOT") else
+        _PKG_PARENT if (_PKG_PARENT / "scripts/server.py").exists() else Path.home() / "LLM/llm.asm")
 HOME = Path.home()
 TOOL_PATH = str(HOME / ".local/pkgroot/usr/bin")        # make / nasm on this machine (no system packages)
 _VENV = HOME / "LLM/.venv/bin/python"

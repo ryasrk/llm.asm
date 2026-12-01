@@ -68,14 +68,15 @@ TOOL = {"name": "run_code", "description": (
                    "required": ["code"]}}
 
 
-def run(code, tools, llm, env, timeout=300):
+def run(code, tools, llm, env, timeout=300, wrap=None):
     """Run `code`; tool calls are executed by tools.call (permissions apply), llm(q, text, max_tokens)
     by the session. Returns the program's output with its exit status."""
     names = [t["name"] for t in tools.schemas() if t["name"] not in NO_NEST]
     parent, child = socket.socketpair()
     out = tempfile.TemporaryFile(mode="w+")
     e = dict(env, ASM_FD=str(child.fileno()), ASM_TOOLS=json.dumps(names), PYTHONUNBUFFERED="1")
-    p = subprocess.Popen([sys.executable, "-I", "-c", BOOT], cwd=tools.root, env=e, stdin=subprocess.PIPE,
+    argv = [sys.executable, "-I", "-c", BOOT]
+    p = subprocess.Popen(wrap(argv) if wrap else argv, cwd=tools.root, env=e, stdin=subprocess.PIPE,
                          stdout=out, stderr=subprocess.STDOUT, pass_fds=(child.fileno(),), text=True,
                          start_new_session=True)
     child.close()

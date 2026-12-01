@@ -54,7 +54,7 @@ from temper.chat import (B, CYA, DIM, GRN, MAG, RED, RST, YEL, ask, choose, is_l
 from temper.util import gpu_lock
 import temper.chat as _tchat
 
-from . import codemode, ext, learn, mcp, ui
+from . import checkpoint, codemode, ext, learn, mcp, sandbox, ui
 
 if ui.HAVE_PT:   # the shared model / provider menus become arrow-key pickers here
     _tchat.choose, _tchat.ask = ui.choose, ui.ask_line
@@ -130,8 +130,14 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
                     "required": ["path", "content"]}},
     {"name": "run_shell", "description": "Run a bash command in the project root and return its output and exit "
-     "code. timeout in seconds (default 120, max 900). Not for interactive programs.",
-     "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}},
+     "code. timeout in seconds (default 120, max 900). Not for interactive programs. Commands run in a sandbox: "
+     "only the project root and /tmp are writable, credentials are hidden, and there is no network unless you set "
+     "network: true (e.g. pip/npm install, git fetch). unsandboxed: true runs outside the sandbox (writing outside "
+     "the project, system tools) and always needs the user's explicit yes: use it only when the sandbox blocks a "
+     "needed step.",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"},
+                                                     "network": {"type": "boolean"},
+                                                     "unsandboxed": {"type": "boolean"}},
                     "required": ["command"]}},
 ]
 
@@ -158,7 +164,7 @@ class Denied(Exception):
 
 # ---------------------------------------------------------------- tools + permissions
 
-SIDE_EFFECTS = {"edit", "shell", "web", "mcp", "code"}
+SIDE_EFFECTS = {"edit", "shell", "web", "mcp", "code", "unsafe"}
 
 
 class Tools:
@@ -171,6 +177,7 @@ class Tools:
         self.undo = []                  # [(path, previous text or None)]
         self.ext = {}                   # name -> {"schema", "fn", "untrusted", "label", "quiet"}
         self.taint = []                 # sources of untrusted content now in the conversation
+        self.sandbox = None             # None = off, else the private /tmp directory for sandboxed runs
 
     def add(self, schema, fn, untrusted=False, label=None, quiet=False):
         self.ext[schema["name"]] = {"schema": schema, "fn": fn, "untrusted": untrusted, "label": label, "quiet": quiet}
@@ -224,6 +231,10 @@ class Tools:
                              "need an interactive yes (/trust clears this after you have checked it)")
             return self.approve(kind, f"{title}   {RED}⚠ untrusted content in context: {src}{RST}", detail) in (
                 "yes", "always")
+        if kind == "unsafe":            # leaving the sandbox: an explicit yes every time, in every mode
+            if not self.interactive:
+                raise Denied("blocked: running outside the sandbox needs an interactive yes")
+            return self.approve(kind, f"{title}   {RED}⚠ runs OUTSIDE the sandbox{RST}", detail) in ("yes", "always")
         if self.mode == "yolo" or kind in self.always:
             return True
         if kind == "edit" and self.mode == "auto-edit":
@@ -316,12 +327,21 @@ class Tools:
         q = self.path(path, write=True)
         return self._write(q, content, f"write {path}")
 
-    def run_shell(self, command, timeout=120):
-        if not self._ok("shell", "run", command):
+    def wrap(self, argv, network=False, unsandboxed=False):
+        """argv under the OS sandbox (when on and not explicitly escaped)."""
+        if self.sandbox is None or unsandboxed:
+            return list(argv)
+        return sandbox.wrap(argv, self.root, self.sandbox, network=network)
+
+    def run_shell(self, command, timeout=120, network=False, unsandboxed=False):
+        network, unsandboxed = bool(network), bool(unsandboxed) and self.sandbox is not None
+        where = ("sandbox off" if self.sandbox is None else "OUTSIDE the sandbox" if unsandboxed
+                 else "sandbox, network on" if network else "sandbox")
+        if not self._ok("unsafe" if unsandboxed else "shell", f"run ({where})", command):
             raise Denied("the user declined this command")
         t = max(1, min(900, int(timeout or 120)))
         env = agent.clean_env()   # API keys never reach commands the model writes
-        p = subprocess.Popen(["bash", "-c", command], cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        p = subprocess.Popen(self.wrap(["bash", "-c", command], network, unsandboxed), cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, text=True, env=env, start_new_session=True)
         try:
             out, _ = p.communicate(timeout=t)
@@ -332,7 +352,13 @@ class Tools:
         except KeyboardInterrupt:
             os.killpg(p.pid, signal.SIGKILL)
             raise
-        return agent.truncate(out or "", 12000) + f"\n[exit {p.returncode}]"
+        note = ""
+        if self.sandbox is not None and not unsandboxed and p.returncode != 0 and re.search(
+                r"Read-only file system|Temporary failure in name resolution|Network is unreachable|Could not resolve "
+                r"host|Name or service not known", out or ""):
+            note = ("\n[sandbox: writes outside the project and network are blocked; retry with network: true if it "
+                    "needs the network, or unsandboxed: true (asks the user) if it must write elsewhere]")
+        return agent.truncate(out or "", 12000) + f"\n[exit {p.returncode}]" + note
 
     def call(self, name, args, only=None):
         if only is not None and name not in only:
@@ -395,6 +421,7 @@ class Code:
         self.mode = a.mode or meta.get("mode") or prefs().get("mode") or "ask"
         approve = approve_tty if not a.print else (lambda *x: "yes" if self.mode != "ask" else "no")
         self.tools = Tools(self.root, self.mode, approve, interactive=not a.print)
+        self.set_sandbox(prefs().get("sandbox", True) and not getattr(a, "no_sandbox", False), quiet=True)
         self.todo = ext.Todo(self.dir / "todo.json", show=lambda t: print("\n".join(f"    {CYA}{ln}{RST}"
                                                                                    for ln in t.splitlines())))
         ext.add_web(self.tools, ask_model=self.helper_ask)
@@ -413,6 +440,8 @@ class Code:
         self._events, self._mlock, self._mthread = [], threading.Lock(), None
         self.main = a.model or meta.get("main") or prefs().get("main")
         self.project = learn.Project(self.root)
+        self.cp = checkpoint.Checkpoints(self.root, self.dir / "checkpoints.git")
+        self.turns = meta.get("turns", [])          # [{"sha", "n", "msg", "t"}] one per turn
         self.all_events = []
         try:
             self.all_events = [json.loads(ln) for ln in (self.dir / "events.log").read_text().splitlines() if ln]
@@ -444,7 +473,7 @@ class Code:
         (self.dir / "messages.json").write_text(json.dumps(msgs, default=str))
         (self.dir / "meta.json").write_text(json.dumps({
             "root": str(self.root), "main": self.main, "mode": self.mode, "cli_sid": self.cli_sid, "cost": self.cost,
-            "memory": self.mem_spec, "memory_on": self.mem_on, "updated": time.time(), "learned_events": self.learned,
+            "memory": self.mem_spec, "memory_on": self.mem_on, "updated": time.time(), "learned_events": self.learned, "turns": self.turns,
             "title": next((short(m["content"], 80) for m in self.messages if m.get("human")), self._meta().get("title"))},
             indent=1))
 
@@ -629,6 +658,12 @@ class Code:
     # -- the turn
     def turn(self, msg):
         sp = providers.parse(self.main)
+        sha = self.cp.snapshot(f"before: {msg}")
+        if sha:
+            self.turns.append({"sha": sha, "n": len(self.messages), "msg": short(msg, 120), "t": time.time()})
+        elif self.cp.disabled and not getattr(self, "_cp_warned", False):
+            self._cp_warned = True
+            print(f"{DIM}  checkpoints off: {self.cp.disabled} (/rewind unavailable; /undo still works){RST}")
         self.event(f"USER: {short(msg, 1500)}")
         with open(self.dir / "transcript.jsonl", "a") as f:
             f.write(json.dumps({"t": time.time(), "user": msg, "main": self.main}) + "\n")
@@ -738,11 +773,28 @@ class Code:
         self.cost += r.cost_usd
         return re.sub(r"<think>.*?</think>", "", r.text or "", flags=re.S).strip()
 
+    def set_sandbox(self, on, quiet=False):
+        if on:
+            ok, why = sandbox.available()
+            if not ok:
+                self.tools.sandbox = None
+                if not quiet:
+                    print(f"  {RED}sandbox unavailable: {why}{RST}")
+                self.sandbox_note = f"off ({why})"
+                return False
+            self.tools.sandbox = sandbox.private_tmp(self.dir)
+            self.sandbox_note = "on"
+        else:
+            self.tools.sandbox = None
+            self.sandbox_note = "off"
+        return True
+
     def run_code(self, code, timeout=300):
         if not self.tools._ok("code", "run_code (Python, code mode)", code):
             raise PermissionError("the user declined this program")
         t0 = time.time()
-        out, status, untrusted = codemode.run(code, self.tools, self.code_llm, agent.clean_env(), timeout)
+        out, status, untrusted = codemode.run(code, self.tools, self.code_llm, agent.clean_env(), timeout,
+                                              wrap=self.tools.wrap)
         self.tools.last_untrusted = ("run_code read " + ", ".join(untrusted[:2])) if untrusted else None
         return agent.truncate(out, 14000) + f"\n{status} ({time.time() - t0:.0f} s)"
 
@@ -1263,6 +1315,52 @@ class Code:
         save_prefs(memory=self.mem_spec, memory_on=self.mem_on)
         print(f"  memory {self.memory_status()}")
 
+    def rewind(self, arg=""):
+        """Go back to the state before an earlier turn: files (any change, by any tool), conversation, or both."""
+        if not self.turns:
+            print(f"  nothing to rewind{' (' + self.cp.disabled + ')' if self.cp.disabled else ''}")
+            return
+        rows = list(reversed(list(enumerate(self.turns))))
+        labels = [f"before turn {i + 1} · {time.strftime('%H:%M', time.localtime(t['t']))} · {t['msg']}"
+                  for i, t in rows]
+        if arg.isdigit() and 1 <= int(arg) <= len(self.turns):
+            idx = int(arg) - 1
+        else:
+            c = ui.choose("Rewind to the state before which turn?", labels)
+            if c is None:
+                return
+            idx = rows[labels.index(c)][0]
+        tgt = self.turns[idx]
+        changed = self.cp.changed_since(tgt["sha"]) if not self.cp.disabled else []
+        print(f"  {len(changed)} file(s) differ from that point" + (": " + short(", ".join(p for _, p in changed), 200)
+                                                                 if changed else ""))
+        opts = {"Files and conversation": (True, True), "Files only": (True, False),
+                "Conversation only": (False, True)}
+        c = ui.choose("Restore what?", list(opts))
+        if c is None:
+            return
+        files, conv = opts[c]
+        if files:
+            try:
+                backup, ch = self.cp.restore(tgt["sha"])
+            except RuntimeError as e:
+                print(f"  {RED}cannot restore files: {e}{RST}")
+                return
+            print(f"  {GRN}files restored{RST} ({len(ch)} changed; the state before this rewind is checkpoint "
+                  f"{backup[:8]})")
+            self.tools.undo.clear()
+        if conv:
+            self.messages = self.messages[:tgt["n"]]
+            self.cli_sid = None                 # a CLI brain cannot rewind its own session: start a new one
+            self.turns = self.turns[:idx]
+            print(f"  {GRN}conversation rewound{RST} to before: {tgt['msg']}")
+        self.event(f"USER rewound to before turn {idx + 1} ({c.lower()})")
+        if self.messages and not conv:
+            self.messages.append({"role": "user", "human": True, "content": f"[The user restored the project files "
+                                  f"to their state before: {tgt['msg']}. Re-read files before editing them.]"})
+            self.messages.append({"role": "assistant", "content": "Noted."})
+        self.save()
+
     def undo(self):
         if not self.tools.undo:
             print("  nothing to undo (only edits made by the API-model tools can be undone here; use /diff + git "
@@ -1295,6 +1393,7 @@ def main(argv=None):
     ap.add_argument("--mode", choices=("ask", "auto-edit", "yolo"))
     ap.add_argument("--memory", help="memory model spec (turns memory on)")
     ap.add_argument("--no-memory", action="store_true")
+    ap.add_argument("--no-sandbox", action="store_true", help="run commands without the OS sandbox")
     ap.add_argument("-C", "--cd", default=".", help="project root (default: the current directory)")
     a = ap.parse_args(argv)
     root = Path(a.cd).resolve()
@@ -1327,7 +1426,7 @@ def main(argv=None):
         _tchat.stop_local()
         return 0
     print(f"{B}asmcode{RST} · {root} · {_tchat.model_label(s.main)} · mode {s.mode} · memory "
-          f"{_tchat.model_label(s.mem_spec) if s.mem_on else 'off'}"
+          f"{_tchat.model_label(s.mem_spec) if s.mem_on else 'off'} · sandbox {s.sandbox_note}"
           + (f" · resumed {s.id}" if sid else "")
           + f"\n{DIM}type / for commands · Esc or Ctrl+C stops the agent · Ctrl+C twice exits{RST}\n")
     prompt = ui.Prompt(SESSIONS.parent / "history", s.toolbar,
@@ -1383,6 +1482,8 @@ def main(argv=None):
                 s.memory_cmd(arg)
             elif cmd == "/undo":
                 s.undo()
+            elif cmd == "/rewind":
+                s.rewind(arg)
             elif cmd == "/lessons":
                 if arg.startswith("rm "):
                     try:
@@ -1403,6 +1504,15 @@ def main(argv=None):
                               f"{'' if up else ' (exited)'}: {short(', '.join(t['name'] for t in srv.tools), 90)}{RST}")
                     for name, why in s.mcp.skipped:
                         print(f"  {DIM}○ {name}: {why}{RST}")
+            elif cmd == "/sandbox":
+                if arg in ("on", "off"):
+                    if arg == "off":
+                        print(f"  {YEL}sandbox off: commands can write anywhere you can and reach the network "
+                              f"(approval prompts still apply){RST}")
+                    if s.set_sandbox(arg == "on"):
+                        save_prefs(sandbox=arg == "on")
+                print(f"  sandbox {s.sandbox_note}  {DIM}(writable: project root + private /tmp; credentials hidden; "
+                      f"network only when a command asks and is allowed; /sandbox on|off){RST}")
             elif cmd == "/todo":
                 print("\n".join(f"  {ln}" for ln in s.todo.render().splitlines()))
             elif cmd == "/skills":
