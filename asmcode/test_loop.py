@@ -72,7 +72,7 @@ class Fake:
                     if calls:
                         chunks.append({"choices": [{"index": 0, "delta": {"tool_calls": calls}}]})
                     chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason":
-                                                "tool_calls" if calls else "stop"}]})
+                                                rep.get("finish") or ("tool_calls" if calls else "stop")}]})
                     chunks.append({"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 7}})
                     for c in chunks:
                         self.wfile.write(f"data: {json.dumps(dict(c, id='x'))}\n\n".encode())
@@ -132,16 +132,26 @@ def main():
           {t["function"]["name"] for t in reqs[0]["tools"]})
     check("loop: context window read from the server", s.ctx_tokens() == 32768)
 
+    # -- a reply cut at the output limit is continued, not silently ended
+    f.script("main", {"text": "Let me think about this at length", "finish": "length"},
+             {"text": "", "tools": [("write_file", {"path": "cut.txt", "content": "done\n"})]}, {"text": "written"})
+    s.turn("write cut.txt")
+    check("output limit: the turn continues and acts", (root / "cut.txt").exists() and
+          any("cut off at the output limit" in str(m.get("content")) for m in s.messages))
+    check("output limit: budget is what the window has left", f.of("main")[-1]["max_tokens"] > 32768 // 4,
+          f.of("main")[-1]["max_tokens"])
+    (root / "cut.txt").unlink()
+
     # -- checkpoints + /rewind (files and conversation)
     n_before = len(s.messages)
     f.script("main", {"text": "", "tools": [("write_file", {"path": "made.txt", "content": "new\n"})]}, {"text": "ok"})
     s.turn("make a file")
-    check("rewind: a checkpoint per turn", len(s.turns) == 2 and (root / "made.txt").exists(), s.turns)
-    picks = iter(["before turn 2", "Files and conversation"])
+    check("rewind: a checkpoint per turn", len(s.turns) == 3 and (root / "made.txt").exists(), s.turns)
+    picks = iter(["before turn 3", "Files and conversation"])
     cli.ui.choose = lambda title, items, **k: next(x for x in items if x.startswith(next(picks)))
     s.rewind()
     check("rewind: created file removed", not (root / "made.txt").exists())
-    check("rewind: conversation back to before the turn", len(s.messages) == n_before and len(s.turns) == 1,
+    check("rewind: conversation back to before the turn", len(s.messages) == n_before and len(s.turns) == 2,
           (len(s.messages), n_before))
     check("rewind: earlier edits kept", (root / "notes.txt").read_text() == "alpha\nBETA\n")
 
@@ -163,8 +173,9 @@ def main():
                                                                                  for m in s2.messages])
     check("context: overflow error -> compacted and retried", s2.messages[-1]["content"] == "summarised.",
           s2.messages[-1])
-    check("context: output tokens fit the window", f.of("main")[-1]["max_tokens"] <= 6000 // 4 + 1,
-          f.of("main")[-1]["max_tokens"])
+    check("context: output tokens fit the window", all(
+        r["max_tokens"] + len(json.dumps(r["messages"])) / 4 <= 6000 * 1.15 for r in f.of("main")[-4:]),
+        [(r["max_tokens"], len(json.dumps(r["messages"])) // 4) for r in f.of("main")[-4:]])
     f.n_ctx = 32768
 
     # -- subagent

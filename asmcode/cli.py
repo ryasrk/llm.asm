@@ -685,7 +685,7 @@ class Code:
         self.messages.append({"role": "user", "human": True, "content": msg})
         spent, steps, t0 = 0.0, 0, time.time()
         try:
-            retried = False
+            retried, cut = False, 0
             while steps < MAX_STEPS:
                 self.compact()
                 system = self.system()
@@ -693,7 +693,7 @@ class Code:
                 md, meter, on = self.stream_start()
                 try:
                     r = providers.complete(sp, system, self.messages, tools=self.tools.schemas(),
-                                           max_tokens=self.out_tokens(), on_text=on)
+                                           max_tokens=self.out_tokens(sent), on_text=on)
                 except providers.ProviderError as e:
                     if retried or not re.search(r"(?i)context|too long|exceed", str(e)):
                         raise
@@ -716,6 +716,15 @@ class Code:
                     m["provider_content"] = r.raw["content"]
                 self.messages.append(m)
                 self.say(r.text, streamed=True)
+                if not r.tool_calls and r.stop_reason in ("length", "max_tokens") and cut < 2:
+                    # the reply hit the output limit (usually a long chain of thought) before acting: say so and
+                    # let the model continue instead of ending the turn with nothing done
+                    cut += 1
+                    print(f"{DIM}  the reply hit the output limit before acting; asking the model to continue{RST}")
+                    self.messages.append({"role": "user", "content": "[Your reply was cut off at the output limit "
+                                          "before you acted. Continue now: think briefly, then make the tool call or "
+                                          "give the answer.]"})
+                    continue
                 if not r.tool_calls:
                     break
                 for c in r.tool_calls:
@@ -905,9 +914,14 @@ class Code:
             return CONTEXT_CHARS
         return int((ctx - min(4096, ctx // 4)) * self.chars_per_token() * 0.8)
 
-    def out_tokens(self):
+    def out_tokens(self, prompt_chars=None):
+        """Output budget: what the window has left after the prompt (thinking models need room to think),
+        at most 16000; 16000 for remote APIs."""
         ctx = self.ctx_tokens()
-        return min(16000, max(1024, ctx // 4)) if ctx else 16000
+        if not ctx:
+            return 16000
+        used = int((prompt_chars if prompt_chars is not None else self.size()) / self.chars_per_token())
+        return max(1024, min(16000, ctx - used - 512))
 
     def size(self, messages=None, system=None):
         return len(system if system is not None else self.system()) + len(json.dumps(

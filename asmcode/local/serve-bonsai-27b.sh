@@ -21,4 +21,4 @@ UB="${UB:-128}"     # prompt micro-batch: 512/256 run out of memory on 8 GB with
 MTP="--spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 3 --spec-draft-p-min 0 --spec-draft-window ${DRAFT_WINDOW:-2048}"
 [ "${NO_MTP:-0}" = 1 ] && MTP=""
 exec "$B/llama-server" -m "${BONSAI_GGUF:-${MODEL:-$HOME/LLM/models-gguf/bonsai-2.5-27b/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf}}" \
-  -ngl 99 -fa on -c "$CTX" -ub "$UB" -ctk "$KV" -ctv "$KV" -np 1 $MTP --jinja --alias bonsai-2.5-27b --host 127.0.0.1 --port 8090 "$@"
+  --cache-ram "${CACHE_RAM:-1024}" -ngl 99 -fa on -c "$CTX" -ub "$UB" -ctk "$KV" -ctv "$KV" -np 1 $MTP --jinja --alias bonsai-2.5-27b --host 127.0.0.1 --port 8090 "$@"
