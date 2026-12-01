@@ -16,3 +16,4 @@ checkpoints/
 .venv/
 __pycache__/
 *.log
+asmcode.egg-info/
