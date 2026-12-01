@@ -78,7 +78,15 @@ provider keys, Claude Code / Codex logins, `~/.netrc`, ...); there is no network
 asks for it (`network: true`, shown in the approval prompt); on WSL, Windows interop is cut
 (otherwise any `.exe` would run outside the sandbox: verified). GPUs stay usable. A command that must
 write elsewhere asks with `unsandboxed: true`, which needs your explicit yes in every mode. With the
-sandbox on, `yolo` cannot touch anything outside the project.
+sandbox on, `yolo` cannot touch anything outside the project. Each command runs in its own PID
+namespace (as in Codex's Linux sandbox): when it ends, times out or asmcode dies, everything it
+started dies too, so a backgrounded `find /` cannot outlive the session.
+
+**Read confinement** (`--confine-reads`, setting `confine_reads`; for benchmarks and repositories you
+do not trust): the file tools refuse paths outside the project, and the sandbox hides `$HOME`,
+`/mnt` (the Windows drives on WSL), `/media`, `/srv` and `/root` except the project itself, like
+OpenCode's `external_directory` deny as used by Google's Harness2. Benchmarks need it: without it the
+model searched the whole disk for the hidden tests.
 
 **Checkpoints**: before every turn the project's files are snapshotted into a shadow git repository
 in the session (your own `.git` is never touched; `.gitignore` applies; big binaries are skipped).

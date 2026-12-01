@@ -3,9 +3,11 @@ memory + lessons (gates), MCP (a fake stdio server) and code mode. No model, no 
 python -m asmcode.test_ext"""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 from pathlib import Path
 
 FAILS = []
@@ -320,6 +322,42 @@ def main():
               and "blocked" in out and not Path(f"{outside}.code").exists(), (out, status))
         for f in (outside, Path(f"{outside}.code")):
             f.unlink(missing_ok=True)
+
+        def alive(tag):
+            return subprocess.run(["pgrep", "-f", tag], capture_output=True).returncode == 0
+        tag = f"sleep {31000 + os.getpid() % 1000}.5"
+        t0 = time.time()
+        out, err = sb.call("run_shell", {"command": f"({tag} >/dev/null 2>&1 &); echo started"})
+        check("sandbox: a background process dies with its command (PID namespace)",
+              "started" in out and time.time() - t0 < 20 and not alive(tag), out)
+        out, err = sb.call("run_shell", {"command": f"bash -c '{tag}' & {tag}", "timeout": 1})
+        check("sandbox: a timeout kills the whole tree", "timed out" in out and not alive(tag), out)
+
+        secret = home / "elsewhere/answers.txt"           # outside the project, readable on this machine
+        secret.parent.mkdir(parents=True, exist_ok=True)
+        secret.write_text("HIDDEN-ANSWER")
+        cf = cli.Tools(root, "yolo", approve, interactive=False)
+        cf.sandbox, cf.confine_reads = sb.sandbox, True
+        out, err = cf.call("read_file", {"path": str(secret)})
+        check("confine: read_file outside the project is refused", err and "confined" in out, out)
+        out, err = cf.call("grep", {"pattern": "HIDDEN", "path": str(secret.parent)})
+        check("confine: grep outside the project is refused", err and "HIDDEN-ANSWER" not in out, out)
+        out, err = cf.call("read_file", {"path": "notes.txt"})
+        check("confine: the project stays readable", not err, out)
+        out, err = cf.call("run_shell", {"command": f"cat {secret}; grep -r HIDDEN {home} /mnt 2>/dev/null; "
+                                                    "cat notes.txt | head -1; echo done"})
+        check("confine: the shell cannot read outside the project", "HIDDEN-ANSWER" not in out and "done" in out
+              and not err, out)
+        if Path("/mnt").is_dir() and any(Path("/mnt").iterdir()):
+            out, err = cf.call("run_shell", {"command": "echo n=$(ls -A /mnt | wc -l)"})
+            check("confine: /mnt (the Windows drives on WSL) is hidden", "n=0" in out, out)
+        argv = sandbox.wrap(["true"], root, sb.sandbox, home=home, confine_reads=True)
+        check("confine: $HOME is hidden from commands", str(home) in argv
+              and argv[argv.index(str(home)) - 1] == "--tmpfs", argv)
+        out, status, _ = codemode.run(f"print(open('notes.txt').read()[:2]); print(open('{secret}').read())",
+                                      cf, llm, dict(os.environ), wrap=cf.wrap)
+        check("confine: run_code still starts (interpreter visible) but cannot read outside",
+              "HIDDEN-ANSWER" not in out and "Error" in out and status.startswith("[exit 1"), (out, status))
 
     print("TEST_EXT " + ("PASSED" if not FAILS else f"FAILED: {FAILS}"))
     return 1 if FAILS else 0

@@ -8,7 +8,11 @@ Policy (the default when `bwrap` works):
 - no network (own network namespace) unless the call asks for it and is allowed;
 - WSL: Windows interop is cut (/run/WSL hidden, WSL_INTEROP unset): otherwise any `.exe` would run on
   the Windows side, outside every Linux sandbox;
-- devices stay visible (GPU work must run), the process dies with asmcode.
+- devices stay visible (GPU work must run);
+- own PID namespace (as Codex's Linux sandbox): when the command ends or is killed, or asmcode dies, every
+  process it started dies too (a backgrounded `find /` cannot outlive it);
+- optional read confinement (`confine_reads`, for benchmarks and untrusted repos, like OpenCode's
+  external_directory deny): $HOME, /mnt, /media, /srv and /root are hidden except the project itself.
 A command that must escape (installing outside the project, writing ~/.config) runs unsandboxed only
 after the user's explicit yes, in every mode."""
 import functools
@@ -40,28 +44,38 @@ def available():
     return True, b
 
 
-def wrap(argv, root, tmpdir, network=False, home=None, extra_write=()):
+CONFINE_DIRS = ["/mnt", "/media", "/srv", "/root"]
+
+
+def wrap(argv, root, tmpdir, network=False, home=None, extra_write=(), confine_reads=False):
     """The bwrap command line that runs `argv` under the policy above."""
     ok, b = available()
     if not ok:
         raise RuntimeError(b)
     home = Path(home or Path.home())
     root = Path(root).resolve()
-    cmd = [b, "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc",
+    cmd = [b, "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--unshare-pid", "--proc", "/proc",
            "--bind", str(tmpdir), "/tmp", "--die-with-parent", "--new-session"]
     if Path("/run/WSL").exists():
         cmd += ["--tmpfs", "/run/WSL"]
+    hidden = []
+    if confine_reads:
+        # the project is bound back below, on top (bwrap resolves bind sources outside the new mounts)
+        hidden = [h for h in map(Path, [*CONFINE_DIRS, home]) if h.is_dir() and not _inside(root, h)]
+        cmd += [a for h in hidden for a in ("--tmpfs", str(h))]
     for d in HIDE_DIRS:
         p = home / d
-        if p.is_dir() and not _inside(root, p):
+        if p.is_dir() and not _inside(root, p) and home not in hidden:
             cmd += ["--tmpfs", str(p)]
     for f in HIDE_FILES:
         p = home / f
-        if p.is_file() and not _inside(root, p):
+        if p.is_file() and not _inside(root, p) and home not in hidden:
             cmd += ["--ro-bind", "/dev/null", str(p)]
-    # the private /tmp would hide an interpreter or venv that lives under /tmp: keep those visible, read-only
-    for k in {Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), Path(sys.executable).resolve().parent}:
-        if str(k).startswith("/tmp/") and not _inside(root, k):
+    # the private /tmp (and read confinement) would hide the interpreter code mode runs with: keep just
+    # that visible, read-only (the venv, the stdlib, the executable, libpython; not the rest of e.g. ~/.local)
+    cover = [Path("/tmp")] + hidden
+    for k in interpreter_paths():
+        if any(_inside(h, k) for h in cover) and not _inside(root, k):
             cmd += ["--ro-bind", str(k), str(k)]
     cmd += ["--bind", str(root), str(root)]
     for w in extra_write:
@@ -72,6 +86,16 @@ def wrap(argv, root, tmpdir, network=False, home=None, extra_write=()):
         cmd += ["--unshare-net"]
     cmd += ["--unsetenv", "WSL_INTEROP", "--chdir", str(root), "--"]
     return cmd + list(argv)
+
+
+def interpreter_paths():
+    base = Path(sys.base_prefix).resolve()
+    ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    ks = {Path(sys.executable).resolve(), base / "lib" / ver}
+    if Path(sys.prefix).resolve() != base:
+        ks.add(Path(sys.prefix).resolve())                    # a venv
+    ks |= set((base / "lib").glob("libpython3*.so*"))
+    return sorted(k for k in ks if k.exists())
 
 
 def _inside(root, p):
